@@ -34,6 +34,16 @@ extension View {
     func eyebrow() -> some View {
         font(.caption.weight(.semibold)).tracking(1.6).textCase(.uppercase).foregroundStyle(Theme.muted)
     }
+
+    /// Liquid Glass where the system has it, a blur before that; for controls floating over photos. The dark tint keeps
+    /// light text readable over a bright sky.
+    @ViewBuilder func glass<S: Shape>(in shape: S) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.tint(.black.opacity(0.35)), in: shape)
+        } else {
+            background(.ultraThinMaterial, in: shape).background(.black.opacity(0.25), in: shape)
+        }
+    }
 }
 
 /// Solid ink capsule for the one primary action on a screen.
@@ -43,7 +53,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .font(.body.weight(.semibold))
             .foregroundStyle(Theme.canvas)
             .padding(.horizontal, 28)
-            .frame(minHeight: 54)
+            .frame(minHeight: 50)
             .frame(maxWidth: .infinity)
             .background(Theme.ink, in: Capsule())
             .scaleEffect(configuration.isPressed ? 0.97 : 1)

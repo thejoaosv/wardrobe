@@ -7,19 +7,19 @@ struct Panel<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if let title { Text(title).eyebrow().padding(.leading, 4) }
             Group(subviews: content) { rows in
                 VStack(spacing: 0) {
                     ForEach(rows) { row in
                         row
                         if row.id != rows.last?.id {
-                            Rectangle().fill(Theme.ink.opacity(0.07)).frame(height: 1).padding(.leading, 18)
+                            Rectangle().fill(Theme.ink.opacity(0.07)).frame(height: 1).padding(.leading, 16)
                         }
                     }
                 }
             }
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             if let footer {
                 Text(footer).font(.footnote).foregroundStyle(Theme.muted).padding(.horizontal, 4)
             }
@@ -35,7 +35,7 @@ struct PanelRow<Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             if let symbol {
                 Image(systemName: symbol).font(.body).frame(width: 24).foregroundStyle(Theme.ink)
             }
@@ -48,9 +48,9 @@ struct PanelRow<Trailing: View>: View {
             Spacer(minLength: 12)
             trailing
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .frame(minHeight: 58)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .frame(minHeight: 50)
         .contentShape(Rectangle())
     }
 }
@@ -97,7 +97,7 @@ struct CountStepper: View {
         Button {
             withAnimation(Theme.spring) { value += change }
         } label: {
-            Image(systemName: symbol).font(.footnote.weight(.bold)).frame(width: 36, height: 36)
+            Image(systemName: symbol).font(.footnote.weight(.bold)).frame(width: 32, height: 32)
                 .background(Theme.ink.opacity(0.06), in: Circle())
         }
         .buttonStyle(PressableStyle())
@@ -119,13 +119,30 @@ struct ChoiceChip: View {
                 Text(title)
             }
             .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 15)
-            .frame(minHeight: 42)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
             .foregroundStyle(selected ? Theme.canvas : Theme.ink)
             .background(selected ? Theme.ink : Theme.ink.opacity(0.06), in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// One scrolling line of chips, edge to edge, that opens with the chosen chip in view; chips need an `.id` to match.
+struct ChipRow<Content: View>: View {
+    let selected: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) { content }.padding(.horizontal, 24)
+            }
+            .scrollIndicators(.hidden)
+            .padding(.horizontal, -24)
+            .onAppear { proxy.scrollTo(selected) }
+        }
     }
 }
 
@@ -140,8 +157,8 @@ struct MenuChipLabel: View {
         }
         .font(.subheadline.weight(.medium))
         .foregroundStyle(Theme.ink)
-        .padding(.horizontal, 14)
-        .frame(minHeight: 38)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 34)
         .background(Theme.ink.opacity(0.06), in: Capsule())
     }
 }

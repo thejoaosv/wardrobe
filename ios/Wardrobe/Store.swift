@@ -580,12 +580,12 @@ final class Store {
     func loadStyling() async {
         let started = changes
         guard let latest: [Styling] = try? await sendList("/api/import/plans/styling"), started == changes else { return }
-        let before = planningDates
-        styling = latest
         let working = Set(latest.filter { $0.status == "working" }.map(\.date))
+        // Any day that stopped being styled has a new outfit (or failed); either way the plans changed. Load them before
+        // dropping the placeholder, or a new day leaves the pager for a moment and the pager jumps back to the first day.
+        if !planningDates.subtracting(working).subtracting(startingPlans).isEmpty { await loadPlans() }
+        styling = latest
         for date in planning.keys where !working.contains(date) && !startingPlans.contains(date) { planning[date] = nil }
-        // Any day that stopped being styled has a new outfit (or failed); either way the plans changed.
-        if !before.subtracting(planningDates).isEmpty { await loadPlans() }
         if let failed = latest.first(where: { $0.status == "failed" }) {
             error = "Couldn't style \(Day.date(failed.date).formatted(.dateTime.weekday(.wide))): \(failed.error ?? "try again.")"
             for entry in latest where entry.status == "failed" {

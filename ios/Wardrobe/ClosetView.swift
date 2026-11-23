@@ -121,7 +121,10 @@ private struct ClosetCell: View {
                 .aspectRatio(1, contentMode: .fit)
                 // A soft pool of light behind each piece with no edge: black clothes stand out on the dark canvas,
                 // white ones on the light canvas, and the grid still reads as clothes, not cards.
-                .background(EllipticalGradient(colors: [Theme.ink.opacity(0.1), Theme.ink.opacity(0)], center: .center, startRadiusFraction: 0, endRadiusFraction: 0.56))
+                // Fades to nothing at 0.5, where the ellipse meets the cell's edges, so no square outline shows.
+                .background(EllipticalGradient(stops: [.init(color: Theme.ink.opacity(0.1), location: 0), .init(color: Theme.ink.opacity(0.04), location: 0.55),
+                                                       .init(color: Theme.ink.opacity(0), location: 1)],
+                                               center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5))
                 .saturation(item.isAvailable ? 1 : 0)
                 .opacity(item.isAvailable ? 1 : 0.35)
                 .overlay(alignment: .bottomTrailing) {

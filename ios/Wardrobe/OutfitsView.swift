@@ -16,7 +16,8 @@ struct OutfitsView: View {
             if days.isEmpty {
                 EmptyPlan { store.sheet = .plan }
             } else {
-                DayStrip(days: days, selected: $selected)
+                // One day has nowhere to jump to.
+                if days.count > 1 { DayStrip(days: days, selected: $selected) }
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 0) {
                         ForEach(days, id: \.self) { date in
@@ -67,7 +68,7 @@ private struct EmptyPlan: View {
     }
 }
 
-/// Compact row of planned dates; tap to jump.
+/// A quiet line of planned dates, the current one in ink with a dot under it; tap to jump.
 private struct DayStrip: View {
     let days: [String]
     @Binding var selected: String?
@@ -75,31 +76,34 @@ private struct DayStrip: View {
 
     var body: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 6) {
+            HStack(spacing: 20) {
                 ForEach(days, id: \.self) { date in
                     let isSelected = date == selected
                     Button {
                         withAnimation(Theme.spring) { selected = date }
                     } label: {
-                        VStack(spacing: 2) {
-                            Text(Day.date(date), format: .dateTime.weekday(.narrow)).font(.caption2.weight(.semibold))
-                            Text(Day.date(date), format: .dateTime.day()).font(.callout.monospacedDigit())
+                        VStack(spacing: 4) {
+                            Group {
+                                if date == Day.today { Text("Today") } else { Text(Day.date(date), format: .dateTime.weekday(.abbreviated).day()) }
+                            }
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular).monospacedDigit())
+                            .foregroundStyle(isSelected ? Theme.ink : Theme.muted)
+                            Circle().fill(Theme.ink).frame(width: 4, height: 4)
+                                .opacity(isSelected ? 1 : 0)
+                                .matchedGeometryEffect(id: isSelected ? "marker" : date, in: marker)
                         }
-                        .frame(width: 40, height: 50)
-                        .foregroundStyle(isSelected ? Theme.canvas : Theme.ink)
-                        .background {
-                            if isSelected { Capsule().fill(Theme.ink).matchedGeometryEffect(id: "marker", in: marker) }
-                        }
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(Day.date(date), format: .dateTime.weekday(.wide).day().month()))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 24)
         }
         .scrollIndicators(.hidden)
-        .padding(.vertical, 8)
+        .padding(.top, 4)
     }
 }
 
@@ -148,6 +152,7 @@ private struct DayPage: View {
                 if let plan, !isStyling { DayMenu(plan: plan).transition(.opacity) }
             }
             .padding(.horizontal, 24)
+            .padding(.top, 8)
 
             // The outfit and the try-on share the big space, like the front and back of a piece.
             Group {
@@ -495,40 +500,67 @@ private struct TryOnViewer: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     let plan: Plan
+    /// Tapping the photo hides the close button and details to see all of it.
+    @State private var chrome = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            RetryingAsyncImage(url: store.url(plan.tryOn?.image, width: 1600)) { phase in
-                if case .success(let image) = phase { image.resizable().scaledToFit() } else { Color.clear }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityLabel("You wearing \(plan.name)")
-
-            HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(plan.style).eyebrow()
-                    Text(plan.name).font(.display(28))
-                    if let warnings = plan.tryOn?.warnings, !warnings.isEmpty {
-                        ReviewerNote(warnings: warnings).padding(.top, 4)
+        ZStack(alignment: .bottom) {
+            Color.black
+                .overlay {
+                    RetryingAsyncImage(url: store.url(plan.tryOn?.image, width: 1600)) { phase in
+                        if case .success(let image) = phase { image.resizable().scaledToFill() } else { Color.clear }
                     }
                 }
-                Spacer()
-                Button("Try again", systemImage: "arrow.clockwise") {
-                    Task { await store.tryOn(plan) }
-                    dismiss()
+                .clipped()
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { chrome.toggle() } }
+                .accessibilityLabel("You wearing \(plan.name)")
+                .accessibilityAddTraits(.isImage)
+
+            if chrome {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(plan.style).font(.caption.weight(.semibold)).tracking(1.6).textCase(.uppercase).foregroundStyle(Theme.ink.opacity(0.75))
+                        Text(plan.name).font(.display(24)).foregroundStyle(Theme.ink).lineLimit(2)
+                        if let warnings = plan.tryOn?.warnings, !warnings.isEmpty {
+                            ReviewerNote(warnings: warnings, color: Theme.ink.opacity(0.75)).padding(.top, 4)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Button("Try again", systemImage: "arrow.clockwise") {
+                        Task { await store.tryOn(plan) }
+                        dismiss()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(QuietButtonStyle())
                 }
-                .labelStyle(.iconOnly)
-                .buttonStyle(QuietButtonStyle())
+                .padding(.leading, 20)
+                .padding([.trailing, .vertical], 14)
+                .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .padding(20)
-        .background(Theme.canvas.ignoresSafeArea())
         .overlay(alignment: .topTrailing) {
-            Button("Close", systemImage: "xmark") { dismiss() }
-                .labelStyle(.iconOnly)
-                .buttonStyle(QuietButtonStyle())
-                .padding(28)
+            if chrome {
+                // The frame goes inside the label so the whole circle is tappable, not just the glyph.
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 44, height: 44)
+                        .glass(in: Circle())
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("Close")
+                    .padding(.horizontal, 16)
+                    .transition(.opacity)
+            }
         }
+        .statusBarHidden(!chrome)
+        // Light text on dark glass reads over any photo.
+        .environment(\.colorScheme, .dark)
     }
 }

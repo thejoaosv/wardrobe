@@ -50,22 +50,18 @@ struct PlanForm: View {
         return replacing == 0 ? range : "\(range) · replaces \(replacing == 1 ? "1 outfit" : "\(replacing) outfits")"
     }
 
-    private var weatherHint: String {
-        ["warm": "Just a top, no layers.", "mild": "A light layer if the style suits it.", "cold": "A hoodie or sweater over the top, and a jacket.", "rain": "A jacket on top."][weather]
-            ?? "Layers for the time of year."
-    }
-
     private var includeName: String? { include.flatMap(store.item)?.name }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 32) {
-                Text("Plan outfits").font(.display(34))
+            VStack(alignment: .leading, spacing: 24) {
+                Text("Plan outfits").font(.display(28))
 
                 choices("When", hint: whenHint) {
-                    FlowLayout {
+                    ChipRow(selected: span) {
                         ForEach(spans, id: \.id) { option in
                             ChoiceChip(title: option.label, symbol: option.id == "pick" ? "calendar" : nil, selected: span == option.id) { span = option.id }
+                                .id(option.id)
                         }
                     }
                     if span == "pick" {
@@ -76,10 +72,11 @@ struct PlanForm: View {
                 }
                 .sensoryFeedback(.selection, trigger: span)
 
-                choices(perDay && dates.count > 1 ? "Weather, unless set per day" : "Weather", hint: weatherHint) {
-                    FlowLayout {
+                choices(perDay && dates.count > 1 ? "Weather, unless set per day" : "Weather") {
+                    ChipRow(selected: weather) {
                         ForEach(weathers, id: \.id) { option in
                             ChoiceChip(title: option.label, symbol: option.symbol, selected: weather == option.id) { weather = option.id }
+                                .id(option.id)
                         }
                     }
                 }
@@ -121,8 +118,8 @@ struct PlanForm: View {
                             .submitLabel(.done)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                     if dates.count > 1 {
                         PanelRow(title: "Different style each day", symbol: "calendar.day.timeline.left") {
                             SwitchButton(title: "Different style each day", isOn: $perDay)
@@ -198,7 +195,7 @@ struct PlanForm: View {
     }
 
     private func choices<Content: View>(_ title: String, hint: String? = nil, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(title).eyebrow()
             content()
             if let hint {
@@ -226,12 +223,12 @@ private struct PickDays: View {
                     } label: {
                         VStack(spacing: 3) {
                             Text(date == days.first ? "Today" : date.formatted(.dateTime.weekday(.abbreviated))).font(.caption2.weight(.semibold))
-                            Text(date, format: .dateTime.day()).font(.title3.monospacedDigit())
+                            Text(date, format: .dateTime.day()).font(.body.weight(.medium).monospacedDigit())
                             Circle().frame(width: 4, height: 4).opacity(planned.contains(key) ? 1 : 0)
                         }
-                        .frame(width: 52, height: 70)
+                        .frame(width: 46, height: 58)
                         .foregroundStyle(isOn ? Theme.canvas : Theme.ink)
-                        .background(isOn ? Theme.ink : Theme.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(isOn ? Theme.ink : Theme.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(PressableStyle())
                     .accessibilityLabel(Text(date, format: .dateTime.weekday(.wide).day().month()))
@@ -252,9 +249,10 @@ private struct StyleChips: View {
     @State private var askingCustom = false
 
     var body: some View {
-        FlowLayout {
+        ChipRow(selected: style) {
             ForEach(presetStyles + (presetStyles.contains(style) ? [] : [style]), id: \.self) { preset in
                 ChoiceChip(title: preset, selected: style == preset) { style = preset }
+                    .id(preset)
             }
             ChoiceChip(title: "Other…", selected: false) { askingCustom = true }
         }

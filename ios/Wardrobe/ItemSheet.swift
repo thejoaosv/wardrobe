@@ -23,6 +23,8 @@ struct ItemSheet: View {
 
     enum Side: String, Identifiable { case front, back; var id: String { rawValue } }
 
+    private var hasPages: Bool { live.backImage != nil || isBusy(.back) }
+
     private func isBusy(_ side: Side) -> Bool { sending == side || (side == .front ? frontStatus : backStatus) == "processing" }
 
     init(item: Item) {
@@ -40,12 +42,12 @@ struct ItemSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 30) {
+                VStack(alignment: .leading, spacing: 18) {
                     photos
 
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
                         TextField("Name", text: $draft.name, axis: .vertical)
-                            .font(.display(30))
+                            .font(.display(24))
                             .submitLabel(.done)
                         HStack(spacing: 8) {
                             Menu {
@@ -61,95 +63,84 @@ struct ItemSheet: View {
                             .sensoryFeedback(.selection, trigger: live.isAvailable)
                             .accessibilityHint("Toggles whether it's in the wash")
                         }
+                        photoNote.font(.footnote)
                     }
 
-                    Panel(title: "For the stylist", footer: "Outfits and cutouts use these. Write text exactly as printed, e.g. front: large \"ROTATION\", small \"LX\" below.") {
+                    // One panel: outfits and cutouts read all of it, so it needs no sections of its own.
+                    Panel {
                         field("Description") {
                             TextField("Fabric, fit, warmth, how dressy it is", text: optional(\.description), axis: .vertical)
-                                .lineLimit(2...6)
+                                .lineLimit(1...6)
                         }
                         field(live.backImage == nil ? "Text on it" : "Text on the front") {
-                            TextField("None", text: optional(\.text), axis: .vertical)
+                            TextField("Exactly as printed, or none", text: optional(\.text), axis: .vertical)
                                 .lineLimit(1...3)
                         }
                         if live.backImage != nil {
                             field("Text on the back") {
-                                TextField("None", text: optional(\.backText), axis: .vertical)
+                                TextField("Exactly as printed, or none", text: optional(\.backText), axis: .vertical)
                                     .lineLimit(1...3)
                             }
                         }
-                    }
-
-                    Panel(title: "Look") {
-                        PanelRow(title: "Main color") {
-                            ColorPicker("Main color", selection: colorBinding(\.color), supportsOpacity: false).labelsHidden()
-                        }
-                        PanelRow(title: "Second color") {
-                            if draft.secondaryColor != nil {
-                                HStack(spacing: 12) {
+                        PanelRow(title: "Colors") {
+                            HStack(spacing: 10) {
+                                ColorPicker("Main color", selection: colorBinding(\.color), supportsOpacity: false).labelsHidden()
+                                if draft.secondaryColor != nil {
+                                    ColorPicker("Second color", selection: colorBinding(\.secondaryColor), supportsOpacity: false).labelsHidden()
                                     Button("Remove second color", systemImage: "xmark.circle.fill") { withAnimation(Theme.spring) { draft.secondaryColor = nil } }
                                         .labelStyle(.iconOnly).foregroundStyle(Theme.muted).buttonStyle(.plain)
-                                    ColorPicker("Second color", selection: colorBinding(\.secondaryColor), supportsOpacity: false).labelsHidden()
+                                } else {
+                                    Button("Add a second color", systemImage: "plus") { withAnimation(Theme.spring) { draft.secondaryColor = "#8a847a" } }
+                                        .labelStyle(.iconOnly).font(.footnote.weight(.bold)).foregroundStyle(Theme.ink)
+                                        .frame(width: 28, height: 28).background(Theme.ink.opacity(0.06), in: Circle())
+                                        .buttonStyle(.plain)
                                 }
-                            } else {
-                                Button("Add") { withAnimation(Theme.spring) { draft.secondaryColor = "#8a847a" } }
-                                    .font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink)
                             }
                         }
                         field("Details") { tags }
-                    }
-
-                    Panel(title: "Laundry", footer: draft.wears == nil
-                          ? "Uses the default for \(Parts.label(draft.part).lowercased()), set in Settings. Outfits can repeat it on nearby days up to this many times."
-                          : "Outfits can repeat it on nearby days up to this many times.") {
                         PanelRow(title: "Wears before washing", detail: draft.wears == nil ? "Default" : nil) {
-                            CountStepper(value: Binding(get: { draft.wears ?? store.defaultWears(draft.part) }, set: { draft.wears = $0 }))
-                        }
-                        if draft.wears != nil {
-                            Button { withAnimation(Theme.spring) { draft.wears = nil } } label: {
-                                PanelRow(title: "Use the default (\(store.defaultWears(draft.part))×)", symbol: "arrow.uturn.backward")
+                            HStack(spacing: 4) {
+                                if draft.wears != nil {
+                                    Button("Use the default (\(store.defaultWears(draft.part))×)", systemImage: "arrow.uturn.backward") {
+                                        withAnimation(Theme.spring) { draft.wears = nil }
+                                    }
+                                    .labelStyle(.iconOnly).font(.footnote.weight(.semibold)).foregroundStyle(Theme.muted)
+                                    .frame(width: 32, height: 32).buttonStyle(.plain)
+                                }
+                                CountStepper(value: Binding(get: { draft.wears ?? store.defaultWears(draft.part) }, set: { draft.wears = $0 }))
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Panel(title: "Photos") {
-                            Menu {
-                                Button("From its photo", systemImage: "arrow.clockwise") { Task { await use(nil, for: .front) } }
-                                photoSources(.front)
-                            } label: {
-                                photoRow(.front, title: "Redo cutout", symbol: "wand.and.sparkles", detail: "Pressed and checked again")
-                            }
-                            .disabled(isBusy(.front))
-                            Menu {
-                                if live.backImage != nil {
-                                    Button("From its photo", systemImage: "arrow.clockwise") { Task { await use(nil, for: .back) } }
-                                }
-                                photoSources(.back)
-                                if live.backImage != nil {
-                                    Button("Remove back", systemImage: "trash", role: .destructive) { Task { await store.removeBack(live) } }
-                                }
-                            } label: {
-                                photoRow(.back, title: live.backImage == nil ? "Add the back" : "Back", symbol: "arrow.uturn.backward.square",
-                                         detail: live.backImage == nil ? "Truer details for outfits" : "Redo, replace or remove")
-                            }
-                            .disabled(isBusy(.back))
-                        }
-                        photoNote.font(.footnote).padding(.horizontal, 4)
-                    }
-
-                    Button("Remove piece", role: .destructive) { confirmingRemove = true }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .padding(24)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 24)
             }
             .scrollPosition($scroll)
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.canvas.ignoresSafeArea())
             .toolbar {
+                // Photo work and removal are rare, so they wait in one menu instead of taking rows.
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu("More", systemImage: "ellipsis") {
+                        Menu("Redo cutout", systemImage: "wand.and.sparkles") {
+                            Button("From its photo", systemImage: "arrow.clockwise") { Task { await use(nil, for: .front) } }
+                            photoSources(.front)
+                        }
+                        .disabled(isBusy(.front))
+                        Menu(live.backImage == nil ? "Add the back" : "Back", systemImage: "arrow.uturn.backward.square") {
+                            if live.backImage != nil {
+                                Button("Redo from its photo", systemImage: "arrow.clockwise") { Task { await use(nil, for: .back) } }
+                            }
+                            photoSources(.back)
+                            if live.backImage != nil {
+                                Button("Remove back", systemImage: "trash", role: .destructive) { Task { await store.removeBack(live) } }
+                            }
+                        }
+                        .disabled(isBusy(.back))
+                        Divider()
+                        Button("Remove piece", systemImage: "trash", role: .destructive) { confirmingRemove = true }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                 }
@@ -233,7 +224,7 @@ struct ItemSheet: View {
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 36)
+            .padding(.bottom, hasPages ? 28 : 0)
             .tag(Side.front)
             if isBusy(.back) || live.backImage != nil {
                 Group {
@@ -248,13 +239,13 @@ struct ItemSheet: View {
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 36)
+                .padding(.bottom, 28)
                 .tag(Side.back)
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: live.backImage != nil || isBusy(.back) ? .automatic : .never))
+        .tabViewStyle(.page(indexDisplayMode: hasPages ? .automatic : .never))
         .indexViewStyle(.page(backgroundDisplayMode: .never))
-        .frame(height: 340)
+        .frame(height: hasPages ? 250 : 220)
         .padding(.horizontal, -24)
         .saturation(live.isAvailable ? 1 : 0)
         .opacity(live.isAvailable ? 1 : 0.6)
@@ -322,20 +313,10 @@ struct ItemSheet: View {
         }
     }
 
-    /// A photo action's row; while that side is being made it says so, with a spinner instead of the chevron.
-    private func photoRow(_ side: Side, title: String, symbol: String, detail: String) -> some View {
-        let busy = isBusy(side)
-        let doing = side == .front ? "Redoing the cutout" : live.backImage == nil ? "Cutting out the back" : "Redoing the back"
-        return PanelRow(title: busy ? doing : title, symbol: symbol, detail: busy ? (sending == side ? "Sending the photo…" : status ?? "About a minute") : detail) {
-            if busy { ProgressView() } else { RowValue() }
-        }
-        .animation(.easeInOut(duration: 0.2), value: busy)
-    }
-
     private func working(_ title: String) -> some View {
         VStack(spacing: 14) {
             GarmentSkeleton(kind: GarmentKind(part: live.part, name: live.name, tags: live.tags ?? []))
-                .frame(height: 190)
+                .frame(height: 160)
             Text(title).eyebrow()
             if let status {
                 Text(status).font(.footnote).foregroundStyle(Theme.muted).multilineTextAlignment(.center).lineLimit(3)
@@ -347,11 +328,11 @@ struct ItemSheet: View {
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.footnote).foregroundStyle(Theme.muted)
-            content()
+            content().font(.callout)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private func optional(_ key: WritableKeyPath<Item, String?>) -> Binding<String> {

@@ -12,7 +12,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 30) {
+                VStack(alignment: .leading, spacing: 24) {
                     Text("Settings").font(.display(34))
 
                     link(.connection) {
@@ -23,8 +23,8 @@ struct SettingsView: View {
                             Spacer()
                             RowValue()
                         }
-                        .padding(.horizontal, 18)
-                        .frame(minHeight: 52)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 48)
                         .background(Theme.card, in: Capsule())
                     }
 
@@ -77,8 +77,8 @@ private struct Page<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                Text(title).font(.display(30))
+            VStack(alignment: .leading, spacing: 22) {
+                Text(title).font(.display(28))
                 content
             }
             .padding(24)
@@ -100,8 +100,8 @@ private struct ConnectionPage: View {
                     .autocorrectionDisabled()
                     .submitLabel(.done)
                     .onSubmit { Task { await store.refresh() } }
-                    .padding(.horizontal, 18)
-                    .frame(minHeight: 58)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 50)
             }
 
             Panel(title: "Status") {
@@ -151,9 +151,9 @@ private struct QualityPage: View {
                 Spacer(minLength: 0)
             }
             .foregroundStyle(Theme.ink)
-            .padding(18)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Theme.ink.opacity(selected ? 0.6 : 0), lineWidth: 1.5))
+            .padding(16)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.ink.opacity(selected ? 0.6 : 0), lineWidth: 1.5))
         }
         .buttonStyle(PressableStyle())
         .disabled(store.settings == nil)
@@ -276,7 +276,7 @@ private struct ChangelogPage: View {
                     ForEach(release.notes, id: \.self) { note in
                         Text(note).font(.subheadline).foregroundStyle(Theme.ink)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 18).padding(.vertical, 14)
+                            .padding(.horizontal, 16).padding(.vertical, 12)
                     }
                 }
             }

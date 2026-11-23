@@ -19,9 +19,9 @@ struct ImportForm: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Add clothes").font(.display(34))
+                    Text("Add clothes").font(.display(28))
                     Text(ready ? "Snap or pick photos. Each piece is found, cut out, pressed and checked for you."
                          : "On the server, run `codex login` to use your ChatGPT plan, or add an OpenAI API key.")
                         .font(.subheadline).foregroundStyle(Theme.muted)
@@ -99,7 +99,7 @@ struct ImportForm: View {
         let label = Text(store.jobs.isEmpty ? "Start importing" : "Import more")
             .font(.body.weight(.semibold))
             .foregroundStyle(Theme.canvas)
-            .frame(maxWidth: .infinity, minHeight: 54)
+            .frame(maxWidth: .infinity, minHeight: 50)
             .background(Theme.ink, in: Capsule())
         if CameraPicker.isAvailable {
             Menu {
@@ -122,11 +122,10 @@ struct ImportForm: View {
 /// What makes a good photo, shown before the first import.
 private struct Tips: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 14) {
             CyclingGarmentSkeleton()
-                .frame(width: 200, height: 160)
+                .frame(width: 160, height: 120)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
             tip("tshirt", "One piece or a whole outfit", "Lay it flat, hang it, or wear it. Every piece in the photo is found.")
             tip("sun.max", "Good light", "Daylight and a plain background give the truest colors and text.")
             tip("wand.and.sparkles", "Cleaned up for you", "Wrinkles are pressed out and each cutout is checked against your photo.")
@@ -164,8 +163,8 @@ private struct NoticeRow: View {
                 .frame(width: 32, height: 32).contentShape(Rectangle())
         }
         .foregroundStyle(Theme.ink)
-        .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(12)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
@@ -180,7 +179,7 @@ private struct WorkingRow: View {
             Group {
                 if let kind { GarmentSkeleton(kind: kind) } else { CyclingGarmentSkeleton() }
             }
-            .frame(width: 56, height: 56)
+            .frame(width: 44, height: 44)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.body.weight(.medium)).lineLimit(1)
                 Text(status).font(.footnote).foregroundStyle(Theme.muted).lineLimit(2).contentTransition(.opacity)
@@ -188,8 +187,8 @@ private struct WorkingRow: View {
             .animation(.easeInOut(duration: 0.25), value: status)
             Spacer(minLength: 0)
         }
-        .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(12)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 }
@@ -202,13 +201,13 @@ private struct JobCard: View {
     var body: some View {
         let (name, stage) = job.current
         let isCrop = name == "crop"
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             RetryingAsyncImage(url: store.url(stage.assetUrl, width: 1000), transaction: Transaction(animation: .easeOut(duration: 0.35))) { phase in
                 if case .success(let image) = phase { image.resizable().scaledToFit().transition(.opacity) }
                 else { GarmentSkeleton(kind: GarmentKind(part: job.metadata.part, name: job.metadata.name)).padding(.vertical, 16) }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 240)
+            .frame(height: 200)
             .shadow(color: .black.opacity(0.1), radius: 12, y: 8)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -242,14 +241,15 @@ private struct JobCard: View {
                 .opacity(busy ? 0.5 : 1)
             }
         }
-        .padding(18)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 }
 
 /// What the AI reviewer still saw wrong after its retries, so the user knows what to check before keeping it.
 struct ReviewerNote: View {
     let warnings: [String]
+    var color = Theme.muted
 
     var body: some View {
         Label {
@@ -258,7 +258,7 @@ struct ReviewerNote: View {
             Image(systemName: "exclamationmark.triangle")
         }
         .font(.footnote)
-        .foregroundStyle(Theme.muted)
+        .foregroundStyle(color)
         .lineLimit(4)
     }
 }
