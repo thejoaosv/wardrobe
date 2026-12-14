@@ -9,8 +9,25 @@ export const PALETTES = new Set(["any", "neutral", "muted", "bold", "monochrome"
 export const DEFAULT_WEARS = { upperbody: 1, midlayer: 3, lowerbody: 3, wholebody_up: 5, shoes: 7, accessories_up: 7 };
 export const wearsFor = (item) => Number.isInteger(item?.wears) ? item.wears : DEFAULT_WEARS[item?.part] ?? 1;
 
-const dayNumber = (date) => Date.parse(`${date}T00:00:00Z`) / DAY;
-const comboKey = (ids) => [...ids].sort().join("+");
+// Fast cached YYYY-MM-DD -> UTC day index without string allocation or Date.parse overhead.
+const dayNumberCache = new Map();
+function dayNumber(date) {
+  let num = dayNumberCache.get(date);
+  if (num !== undefined) return num;
+  if (typeof date === "string" && date.length === 10 && date.charCodeAt(4) === 45 && date.charCodeAt(7) === 45) {
+    const y = (date.charCodeAt(0) - 48) * 1000 + (date.charCodeAt(1) - 48) * 100 + (date.charCodeAt(2) - 48) * 10 + (date.charCodeAt(3) - 48);
+    const m = (date.charCodeAt(5) - 48) * 10 + (date.charCodeAt(6) - 48);
+    const d = (date.charCodeAt(8) - 48) * 10 + (date.charCodeAt(9) - 48);
+    num = Date.UTC(y, m - 1, d) / DAY;
+  } else {
+    num = Date.parse(`${date}T00:00:00Z`) / DAY;
+  }
+  if (dayNumberCache.size > 4096) dayNumberCache.clear();
+  dayNumberCache.set(date, num);
+  return num;
+}
+
+const comboKey = (ids) => (ids.length <= 1 ? (ids[0] || "") : [...ids].sort().join("+"));
 
 export const planSchema = {
   type: "object",
@@ -36,18 +53,41 @@ export const planSchema = {
 
 // Plans for other dates near the requested range: what the model must avoid repeating.
 export function historyFor(plans, dates) {
-  const targets = dates.map(dayNumber);
-  const first = Math.min(...targets) - 30;
-  const last = Math.max(...targets) + SPACING_DAYS;
-  return Object.values(plans)
-    .filter((plan) => !dates.includes(plan.date) && dayNumber(plan.date) >= first && dayNumber(plan.date) <= last)
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map(({ date, garmentIds }) => ({ date, garmentIds }));
+  const excluded = new Set(dates);
+  let minTarget = Infinity;
+  let maxTarget = -Infinity;
+  for (let i = 0; i < dates.length; i += 1) {
+    const dn = dayNumber(dates[i]);
+    if (dn < minTarget) minTarget = dn;
+    if (dn > maxTarget) maxTarget = dn;
+  }
+  const first = minTarget - 30;
+  const last = maxTarget + SPACING_DAYS;
+  const out = [];
+  for (const plan of Object.values(plans)) {
+    if (excluded.has(plan.date)) continue;
+    const dn = dayNumber(plan.date);
+    if (dn >= first && dn <= last) out.push({ date: plan.date, garmentIds: plan.garmentIds });
+  }
+  out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  return out;
 }
 
 export function buildPlanPrompt({ items, days, history }) {
+  // Single pass over history to index worn dates per garment id (O(H*G + I) instead of O(I*H*G)).
+  const wornByGarment = new Map();
+  for (let i = 0; i < history.length; i += 1) {
+    const plan = history[i];
+    const ids = plan.garmentIds;
+    for (let j = 0; j < ids.length; j += 1) {
+      const id = ids[j];
+      let list = wornByGarment.get(id);
+      if (!list) { list = []; wornByGarment.set(id, list); }
+      list.push(plan.date);
+    }
+  }
   // Each piece carries the nearby dates it is already worn on, so rotation doesn't need cross-referencing ids.
-  const wardrobe = items.map((item) => ({ ...pick(item), wears: wearsFor(item), wornOn: history.filter((plan) => plan.garmentIds.includes(item.id)).map((plan) => plan.date) }));
+  const wardrobe = items.map((item) => ({ ...pick(item), wears: wearsFor(item), wornOn: wornByGarment.get(item.id) || [] }));
   // Fixed instructions come first and the request-specific data last, so the API can reuse the cached prefix.
   return `You are a personal stylist planning outfits from a real wardrobe. The wardrobe, nearby outfits and requested days follow the rules below.
 
@@ -110,39 +150,156 @@ export function validatePlan(result, { items, days }) {
   });
 }
 
-// How often each garment is worn within SPACING_DAYS of date, not counting date itself.
-function wornNear(plans, date) {
-  const target = dayNumber(date);
+// How often each garment is worn within SPACING_DAYS of date, not counting date itself (O(1) via ±SPACING_DAYS keys).
+function wornNearMap(plans, date) {
   const worn = new Map();
-  for (const plan of Object.values(plans)) {
-    if (plan.date !== date && Math.abs(dayNumber(plan.date) - target) <= SPACING_DAYS) plan.garmentIds.forEach((id) => worn.set(id, (worn.get(id) || 0) + 1));
+  const neighbors = neighborDates(date);
+  for (let i = 0; i < neighbors.length; i += 1) {
+    const other = plans[neighbors[i]];
+    if (!other) continue;
+    const ids = other.garmentIds;
+    if (!ids?.length) continue;
+    for (let j = 0; j < ids.length; j += 1) {
+      const id = ids[j];
+      worn.set(id, (worn.get(id) || 0) + 1);
+    }
   }
   return worn;
 }
 
+const neighborDatesCache = new Map();
+function neighborDates(date) {
+  let dates = neighborDatesCache.get(date);
+  if (dates) return dates;
+  const base = dayNumber(date);
+  dates = [];
+  for (let delta = -SPACING_DAYS; delta <= SPACING_DAYS; delta += 1) {
+    if (delta === 0) continue;
+    const d = new Date((base + delta) * DAY);
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    dates.push(`${y}-${m < 10 ? "0" : ""}${m}-${day < 10 ? "0" : ""}${day}`);
+  }
+  if (neighborDatesCache.size > 4096) neighborDatesCache.clear();
+  neighborDatesCache.set(date, dates);
+  return dates;
+}
+
 // Garment ids on date that go past their wear limit nearby; the app uses this to flag repeats.
 export function repeatedGarments(plans, date, items = []) {
-  const worn = wornNear(plans, date);
-  const byId = new Map(items.map((item) => [item.id, item]));
-  return (plans[date]?.garmentIds || []).filter((id) => (worn.get(id) || 0) >= wearsFor(byId.get(id)));
+  const plan = plans[date];
+  const selfIds = plan?.garmentIds;
+  if (!selfIds?.length) return [];
+  // O(1): only the 2*SPACING_DAYS adjacent dates can be within SPACING_DAYS.
+  const neighbors = neighborDates(date);
+  let worn = null;
+  for (let i = 0; i < neighbors.length; i += 1) {
+    const other = plans[neighbors[i]];
+    if (!other) continue;
+    const ids = other.garmentIds;
+    if (!ids?.length) continue;
+    if (!worn) worn = new Map();
+    for (let j = 0; j < ids.length; j += 1) {
+      const id = ids[j];
+      worn.set(id, (worn.get(id) || 0) + 1);
+    }
+  }
+  if (!worn) return [];
+  const repeats = [];
+  for (let i = 0; i < selfIds.length; i += 1) {
+    const id = selfIds[i];
+    const count = worn.get(id);
+    if (!count) continue;
+    let item;
+    for (let j = 0; j < items.length; j += 1) {
+      if (items[j].id === id) { item = items[j]; break; }
+    }
+    if (count >= wearsFor(item)) repeats.push(id);
+  }
+  return repeats;
+}
+
+// Sliding-window computation of repeats for every planned date in O(P log P + I) instead of O(P^2 + P*I).
+export function repeatedGarmentsForAll(plans, items = []) {
+  const list = Object.values(plans)
+    .map((plan) => ({ plan, dayNum: dayNumber(plan.date) }))
+    .sort((a, b) => a.dayNum - b.dayNum);
+  const byId = new Map();
+  for (let i = 0; i < items.length; i += 1) byId.set(items[i].id, items[i]);
+
+  const windowCounts = new Map();
+  let left = 0;
+  let right = 0;
+  const result = new Map();
+
+  for (let i = 0; i < list.length; i += 1) {
+    const { plan, dayNum } = list[i];
+    const maxDay = dayNum + SPACING_DAYS;
+    const minDay = dayNum - SPACING_DAYS;
+    while (right < list.length && list[right].dayNum <= maxDay) {
+      const ids = list[right].plan.garmentIds;
+      for (let j = 0; j < ids.length; j += 1) windowCounts.set(ids[j], (windowCounts.get(ids[j]) || 0) + 1);
+      right += 1;
+    }
+    while (left < right && list[left].dayNum < minDay) {
+      const ids = list[left].plan.garmentIds;
+      for (let j = 0; j < ids.length; j += 1) {
+        const next = windowCounts.get(ids[j]) - 1;
+        if (next <= 0) windowCounts.delete(ids[j]);
+        else windowCounts.set(ids[j], next);
+      }
+      left += 1;
+    }
+    const selfIds = plan.garmentIds || [];
+    const repeats = [];
+    for (let j = 0; j < selfIds.length; j += 1) {
+      const id = selfIds[j];
+      // Exclude this plan's own occurrences of id from the window count.
+      let selfCount = 1;
+      if (selfIds.length > 1) {
+        selfCount = 0;
+        for (let k = 0; k < selfIds.length; k += 1) if (selfIds[k] === id) selfCount += 1;
+      }
+      const nearWears = (windowCounts.get(id) || 0) - selfCount;
+      if (nearWears >= wearsFor(byId.get(id))) repeats.push(id);
+    }
+    result.set(plan.date, repeats);
+  }
+  return result;
 }
 
 // Avoidable rule breaks in a fresh plan: a recent garment reused while an unused same-part garment existed, or a repeated combo.
 export function planIssues(plans, planned, items) {
-  const merged = { ...plans, ...Object.fromEntries(planned.map((plan) => [plan.date, plan])) };
-  const byId = new Map(items.map((item) => [item.id, item]));
+  const merged = { ...plans };
+  for (let i = 0; i < planned.length; i += 1) merged[planned[i].date] = planned[i];
+  const byId = new Map();
+  const byPart = new Map();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    byId.set(item.id, item);
+    let group = byPart.get(item.part);
+    if (!group) { group = []; byPart.set(item.part, group); }
+    group.push(item);
+  }
   const issues = [];
-  for (const { date } of planned) {
-    const worn = wornNear(merged, date);
-    for (const id of repeatedGarments(merged, date, items)) {
-      const part = byId.get(id)?.part;
-      if (items.some((item) => item.part === part && (worn.get(item.id) || 0) < wearsFor(item))) issues.push(`${date} wears ${id} past its wash limit although other ${part} items are free`);
+  for (let i = 0; i < planned.length; i += 1) {
+    const { date, garmentIds } = planned[i];
+    const worn = wornNearMap(merged, date);
+    for (let j = 0; j < garmentIds.length; j += 1) {
+      const id = garmentIds[j];
+      const item = byId.get(id);
+      if ((worn.get(id) || 0) < wearsFor(item)) continue;
+      const part = item?.part;
+      const siblings = byPart.get(part);
+      if (siblings && siblings.some((candidate) => (worn.get(candidate.id) || 0) < wearsFor(candidate))) {
+        issues.push(`${date} wears ${id} past its wash limit although other ${part} items are free`);
+      }
     }
   }
   const dates = new Set(planned.map((plan) => plan.date));
   // One top and one bottom leave no way to avoid repeating the combination.
-  const count = (part) => items.filter((item) => item.part === part).length;
-  if (count("upperbody") > 1 || count("lowerbody") > 1) {
+  if ((byPart.get("upperbody")?.length || 0) > 1 || (byPart.get("lowerbody")?.length || 0) > 1) {
     for (const date of duplicateCombos(merged)) if (dates.has(date)) issues.push(`${date} repeats an earlier outfit combination`);
   }
   return issues;
@@ -150,103 +307,242 @@ export function planIssues(plans, planned, items) {
 
 // Layers that ignore the day's weather although the wardrobe could have followed it.
 export function layerIssues(days, planned, items) {
-  const parts = (date) => new Set((planned.find((plan) => plan.date === date)?.garmentIds || []).map((id) => items.find((item) => item.id === id)?.part));
-  const has = (part) => items.some((item) => item.part === part);
-  return days.filter((day) => !day.replace).flatMap(({ date, weather }) => {
-    const worn = parts(date);
-    if (weather === "warm" && (worn.has("midlayer") || worn.has("wholebody_up"))) return [`${date} is warm: drop the midlayer and outer layer`];
-    if (weather === "cold" && has("midlayer") && !worn.has("midlayer")) return [`${date} is cold: add a midlayer over the base top`];
-    if (weather === "rain" && has("wholebody_up") && !worn.has("wholebody_up")) return [`${date} is rainy: add an outer layer`];
-    return [];
-  });
+  const partOf = new Map();
+  const availableParts = new Set();
+  for (let i = 0; i < items.length; i += 1) {
+    partOf.set(items[i].id, items[i].part);
+    availableParts.add(items[i].part);
+  }
+  const plannedByDate = new Map(planned.map((plan) => [plan.date, plan.garmentIds || []]));
+  const issues = [];
+  for (let i = 0; i < days.length; i += 1) {
+    const day = days[i];
+    if (day.replace) continue;
+    const ids = plannedByDate.get(day.date) || [];
+    let hasMid = false;
+    let hasOuter = false;
+    for (let j = 0; j < ids.length; j += 1) {
+      const part = partOf.get(ids[j]);
+      if (part === "midlayer") hasMid = true;
+      else if (part === "wholebody_up") hasOuter = true;
+    }
+    if (day.weather === "warm" && (hasMid || hasOuter)) issues.push(`${day.date} is warm: drop the midlayer and outer layer`);
+    else if (day.weather === "cold" && availableParts.has("midlayer") && !hasMid) issues.push(`${day.date} is cold: add a midlayer over the base top`);
+    else if (day.weather === "rain" && availableParts.has("wholebody_up") && !hasOuter) issues.push(`${day.date} is rainy: add an outer layer`);
+  }
+  return issues;
 }
 
 // Days that named a piece to build around but didn't get it.
 export function includeIssues(days, planned) {
-  return days.filter((day) => day.include && !day.replace).flatMap(({ date, include }) => {
-    const ids = planned.find((plan) => plan.date === date)?.garmentIds || [];
-    return ids.includes(include) ? [] : [`${date} must include ${include}`];
-  });
+  const plannedByDate = new Map(planned.map((plan) => [plan.date, plan.garmentIds || []]));
+  const issues = [];
+  for (let i = 0; i < days.length; i += 1) {
+    const day = days[i];
+    if (!day.include || day.replace) continue;
+    const ids = plannedByDate.get(day.date) || [];
+    if (!ids.includes(day.include)) issues.push(`${day.date} must include ${day.include}`);
+  }
+  return issues;
 }
 
 // Swaps that kept every other piece and put one different piece of the same part in place of the swapped one pass.
 export function swapIssues(days, planned, library) {
   const partOf = new Map(library.map((item) => [item.id, item.part]));
-  return days.filter((day) => day.replace).flatMap(({ date, replace, keep }) => {
-    const ids = planned.find((plan) => plan.date === date)?.garmentIds || [];
+  const plannedByDate = new Map(planned.map((plan) => [plan.date, plan.garmentIds || []]));
+  const issues = [];
+  for (let i = 0; i < days.length; i += 1) {
+    const day = days[i];
+    if (!day.replace) continue;
+    const { date, replace, keep } = day;
+    const ids = plannedByDate.get(date) || [];
     const part = partOf.get(replace);
-    const swapped = ids.length === keep.length + 1 && keep.every((id) => ids.includes(id)) && ids.some((id) => id !== replace && !keep.includes(id) && partOf.get(id) === part);
-    return swapped ? [] : [`${date} must keep ${keep.join(", ") || "nothing else"} and replace only ${replace} with another ${part}`];
-  });
+    const idSet = new Set(ids);
+    const keepSet = new Set(keep);
+    const swapped = ids.length === keep.length + 1
+      && keep.every((id) => idSet.has(id))
+      && ids.some((id) => id !== replace && !keepSet.has(id) && partOf.get(id) === part);
+    if (!swapped) issues.push(`${date} must keep ${keep.join(", ") || "nothing else"} and replace only ${replace} with another ${part}`);
+  }
+  return issues;
 }
 
 // Every date whose exact garment combination also appears on another date.
 export function duplicateCombos(plans) {
   const groups = new Map();
-  for (const plan of Object.values(plans)) groups.set(comboKey(plan.garmentIds), [...(groups.get(comboKey(plan.garmentIds)) || []), plan.date]);
-  return [...groups.values()].filter((dates) => dates.length > 1).flat();
+  for (const plan of Object.values(plans)) {
+    const key = comboKey(plan.garmentIds);
+    let list = groups.get(key);
+    if (!list) { list = []; groups.set(key, list); }
+    list.push(plan.date);
+  }
+  const out = [];
+  for (const dates of groups.values()) {
+    if (dates.length > 1) {
+      for (let i = 0; i < dates.length; i += 1) out.push(dates[i]);
+    }
+  }
+  return out;
 }
 
 // Parts that make an outfit's look; shoes and accessories repeat too often to count.
 const LOOK = new Set(["upperbody", "midlayer", "wholebody_up", "lowerbody"]);
 // Parts a closet usually has a few of, which should take turns.
-const ROTATING = ["lowerbody", "midlayer", "wholebody_up"];
-const near = (a, b) => a !== b && Math.abs(dayNumber(a) - dayNumber(b)) <= SPACING_DAYS;
+const ROTATING = new Set(["lowerbody", "midlayer", "wholebody_up"]);
 
 // Fresh days that put the same two look pieces together as another day close by, e.g. the same jeans and hoodie.
 // Only avoidable ones: with 3 tops and 2 bottoms there are 6 top-bottom pairs, so 7 nearby days must repeat one.
 export function pairIssues(plans, planned, items) {
-  const merged = { ...plans, ...Object.fromEntries(planned.map((plan) => [plan.date, plan])) };
-  const partOf = new Map(items.map((item) => [item.id, item.part]));
-  const count = (part) => items.filter((item) => item.part === part).length;
-  const look = (ids) => ids.filter((id) => LOOK.has(partOf.get(id)));
-  return planned.flatMap(({ date, garmentIds }) => {
-    const mine = look(garmentIds);
-    for (const other of Object.values(merged)) {
-      if (!near(date, other.date)) continue;
-      const shared = mine.filter((id) => other.garmentIds.includes(id));
-      if (shared.length < 2) continue;
-      const [a, b] = shared.map((id) => partOf.get(id));
-      const wearingBoth = Object.values(merged).filter((plan) => (plan.date === date || near(date, plan.date))
-        && plan.garmentIds.some((id) => partOf.get(id) === a) && plan.garmentIds.some((id) => partOf.get(id) === b)).length;
-      if (wearingBoth <= count(a) * count(b)) return [`${date} pairs ${shared.join(" with ")} again, as on ${other.date}: change one of them`];
+  const merged = { ...plans };
+  for (let i = 0; i < planned.length; i += 1) merged[planned[i].date] = planned[i];
+  const partOf = new Map();
+  const partCounts = new Map();
+  for (let i = 0; i < items.length; i += 1) {
+    const { id, part } = items[i];
+    partOf.set(id, part);
+    partCounts.set(part, (partCounts.get(part) || 0) + 1);
+  }
+
+  const issues = [];
+  for (let i = 0; i < planned.length; i += 1) {
+    const { date, garmentIds } = planned[i];
+    const mine = [];
+    for (let j = 0; j < garmentIds.length; j += 1) {
+      if (LOOK.has(partOf.get(garmentIds[j]))) mine.push(garmentIds[j]);
     }
-    return [];
-  });
+    if (mine.length < 2) continue;
+    const neighbors = neighborDates(date);
+    const nearbyPlans = [];
+    for (let j = 0; j < neighbors.length; j += 1) {
+      const other = merged[neighbors[j]];
+      if (other) nearbyPlans.push(other);
+    }
+    for (let j = 0; j < nearbyPlans.length; j += 1) {
+      const other = nearbyPlans[j];
+      const shared = [];
+      for (let k = 0; k < mine.length; k += 1) {
+        if (other.garmentIds.includes(mine[k])) shared.push(mine[k]);
+      }
+      if (shared.length < 2) continue;
+      const a = partOf.get(shared[0]);
+      const b = partOf.get(shared[1]);
+      // Count date itself + nearby plans that wear both parts a and b.
+      let wearingBoth = 1;
+      for (let k = 0; k < nearbyPlans.length; k += 1) {
+        const ids = nearbyPlans[k].garmentIds;
+        let hasA = false;
+        let hasB = false;
+        for (let m = 0; m < ids.length; m += 1) {
+          const p = partOf.get(ids[m]);
+          if (p === a) hasA = true;
+          if (p === b) hasB = true;
+        }
+        if (hasA && hasB) wearingBoth += 1;
+      }
+      if (wearingBoth <= (partCounts.get(a) || 0) * (partCounts.get(b) || 0)) {
+        issues.push(`${date} pairs ${shared.join(" with ")} again, as on ${other.date}: change one of them`);
+        break;
+      }
+    }
+  }
+  return issues;
 }
 
 // Fresh days that lean on one piece while another of the same part sits unworn nearby.
 export function rotationIssues(plans, planned, items, days = []) {
-  const merged = { ...plans, ...Object.fromEntries(planned.map((plan) => [plan.date, plan])) };
-  const byId = new Map(items.map((item) => [item.id, item]));
-  const uses = (id, date) => Object.values(merged).filter((plan) => near(date, plan.date) && plan.garmentIds.includes(id)).length;
-  return planned.flatMap(({ date, garmentIds }) => {
-    const day = days.find((entry) => entry.date === date);
-    return garmentIds.flatMap((id) => {
+  const merged = { ...plans };
+  for (let i = 0; i < planned.length; i += 1) merged[planned[i].date] = planned[i];
+  const byId = new Map();
+  const byPart = new Map();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    byId.set(item.id, item);
+    if (ROTATING.has(item.part)) {
+      let group = byPart.get(item.part);
+      if (!group) { group = []; byPart.set(item.part, group); }
+      group.push(item.id);
+    }
+  }
+  const daysByDate = new Map(days.map((entry) => [entry.date, entry]));
+
+  const issues = [];
+  for (let i = 0; i < planned.length; i += 1) {
+    const { date, garmentIds } = planned[i];
+    const day = daysByDate.get(date);
+    const nearCounts = wornNearMap(merged, date);
+    for (let j = 0; j < garmentIds.length; j += 1) {
+      const id = garmentIds[j];
       const part = byId.get(id)?.part;
-      if (!ROTATING.includes(part) || id === day?.include) return [];
-      const others = items.filter((item) => item.part === part && item.id !== id).map((item) => ({ id: item.id, count: uses(item.id, date) }));
-      const least = others.sort((a, b) => a.count - b.count)[0];
-      const count = uses(id, date);
+      if (!ROTATING.has(part) || id === day?.include) continue;
+      const siblings = byPart.get(part);
+      if (!siblings || siblings.length < 2) continue;
+      let leastId = null;
+      let leastCount = Infinity;
+      for (let k = 0; k < siblings.length; k += 1) {
+        const siblingId = siblings[k];
+        if (siblingId === id) continue;
+        const c = nearCounts.get(siblingId) || 0;
+        if (c < leastCount) {
+          leastCount = c;
+          leastId = siblingId;
+        }
+      }
+      const count = nearCounts.get(id) || 0;
       // One extra wear is fine (the same jeans two days running); two more than a sibling is leaning on a favorite.
-      return least && count - least.count >= 2 ? [`${date} wears ${id} on ${count + 1} nearby days while ${least.id} is worn on ${least.count}: rotate to a less worn ${part}`] : [];
-    });
-  });
+      if (leastId !== null && count - leastCount >= 2) {
+        issues.push(`${date} wears ${id} on ${count + 1} nearby days while ${leastId} is worn on ${leastCount}: rotate to a less worn ${part}`);
+      }
+    }
+  }
+  return issues;
 }
 
 // Restyles that came back to an outfit the user already saw, or changed too little of the current one.
 export function restyleIssues(days, planned, items) {
-  const partOf = new Map(items.map((item) => [item.id, item.part]));
-  return days.filter((day) => day.avoid?.length && !day.replace).flatMap(({ date, avoid }) => {
-    const ids = planned.find((plan) => plan.date === date)?.garmentIds || [];
-    if (avoid.some((seen) => comboKey(seen) === comboKey(ids))) return [`${date} repeats an outfit the user already rejected`];
-    // Measured against every outfit seen, so a restyle can't drift back to an earlier one with one piece changed.
-    // Two changed pieces are only asked for when the wardrobe has another piece in at least two look parts.
-    const changedFrom = (seen) => ids.filter((id) => LOOK.has(partOf.get(id)) && !seen.includes(id)).length;
-    const possible = (seen) => [...LOOK].filter((part) => items.some((item) => item.part === part && !seen.includes(item.id))).length;
-    const short = avoid.filter((seen) => changedFrom(seen) < Math.min(2, possible(seen)));
-    if (!short.length) return [];
-    const changed = Math.min(...short.map(changedFrom));
-    return [`${date} is a restyle but differs by only ${changed} piece${changed === 1 ? "" : "s"} from an outfit the user already saw: change at least the base top and the bottom or layer`];
-  });
+  const partOf = new Map();
+  const byPart = new Map();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    partOf.set(item.id, item.part);
+    if (LOOK.has(item.part)) {
+      let group = byPart.get(item.part);
+      if (!group) { group = []; byPart.set(item.part, group); }
+      group.push(item.id);
+    }
+  }
+  const plannedByDate = new Map(planned.map((plan) => [plan.date, plan.garmentIds || []]));
+  const lookParts = [...LOOK];
+  const issues = [];
+  for (let i = 0; i < days.length; i += 1) {
+    const day = days[i];
+    if (!day.avoid?.length || day.replace) continue;
+    const { date, avoid } = day;
+    const ids = plannedByDate.get(date) || [];
+    const idsKey = comboKey(ids);
+    const lookIds = ids.filter((id) => LOOK.has(partOf.get(id)));
+    let repeated = false;
+    let minChanged = Infinity;
+    let anyShort = false;
+    for (let j = 0; j < avoid.length; j += 1) {
+      const seen = avoid[j];
+      if (comboKey(seen) === idsKey) { repeated = true; break; }
+      const seenSet = new Set(seen);
+      let changed = 0;
+      for (let k = 0; k < lookIds.length; k += 1) {
+        if (!seenSet.has(lookIds[k])) changed += 1;
+      }
+      let possible = 0;
+      for (let k = 0; k < lookParts.length; k += 1) {
+        const group = byPart.get(lookParts[k]);
+        if (group && group.some((id) => !seenSet.has(id))) possible += 1;
+      }
+      if (changed < Math.min(2, possible)) {
+        anyShort = true;
+        if (changed < minChanged) minChanged = changed;
+      }
+    }
+    if (repeated) issues.push(`${date} repeats an outfit the user already rejected`);
+    else if (anyShort) issues.push(`${date} is a restyle but differs by only ${minChanged} piece${minChanged === 1 ? "" : "s"} from an outfit the user already saw: change at least the base top and the bottom or layer`);
+  }
+  return issues;
 }

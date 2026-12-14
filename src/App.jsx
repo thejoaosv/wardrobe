@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Plus, Trash, X } from "@phosphor-icons/react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check } from "@phosphor-icons/react/dist/csr/Check";
+import { Plus } from "@phosphor-icons/react/dist/csr/Plus";
+import { Trash } from "@phosphor-icons/react/dist/csr/Trash";
+import { X } from "@phosphor-icons/react/dist/csr/X";
 import { WardrobeImportFlow, api } from "./import-flow.jsx";
 import { OptimizedImage } from "./OptimizedImage.jsx";
 
@@ -74,13 +77,14 @@ function rgbToHex(red, green, blue) {
   return `#${[red, green, blue].map((value) => Math.max(0, Math.min(255, value)).toString(16).padStart(2, "0")).join("")}`;
 }
 
-function colorDistance(first, second) {
-  return Math.sqrt(
-    ((first.red - second.red) ** 2)
-    + ((first.green - second.green) ** 2)
-    + ((first.blue - second.blue) ** 2),
-  );
+function colorDistanceSq(first, second) {
+  const dr = first.red - second.red;
+  const dg = first.green - second.green;
+  const db = first.blue - second.blue;
+  return dr * dr + dg * dg + db * db;
 }
+
+const MIN_PALETTE_DISTANCE_SQ = 38 * 38;
 
 function extractPalette(image) {
   const canvas = document.createElement("canvas");
@@ -100,13 +104,16 @@ function extractPalette(image) {
     const red = pixels[index];
     const green = pixels[index + 1];
     const blue = pixels[index + 2];
-    const key = `${Math.round(red / 28)}-${Math.round(green / 28)}-${Math.round(blue / 28)}`;
-    const current = buckets.get(key) || { red: 0, green: 0, blue: 0, count: 0 };
+    const key = (Math.round(red / 28) << 10) | (Math.round(green / 28) << 5) | Math.round(blue / 28);
+    let current = buckets.get(key);
+    if (!current) {
+      current = { red: 0, green: 0, blue: 0, count: 0 };
+      buckets.set(key, current);
+    }
     current.red += red;
     current.green += green;
     current.blue += blue;
     current.count += 1;
-    buckets.set(key, current);
   }
 
   const ranked = [...buckets.values()]
@@ -120,7 +127,7 @@ function extractPalette(image) {
 
   const selected = [];
   for (const color of ranked) {
-    if (selected.every((existing) => colorDistance(existing, color) > 38)) selected.push(color);
+    if (selected.every((existing) => colorDistanceSq(existing, color) > MIN_PALETTE_DISTANCE_SQ)) selected.push(color);
     if (selected.length === 5) break;
   }
 
@@ -162,7 +169,9 @@ function sampleImageColor(image, canvas, event) {
   return null;
 }
 
-function GalleryItem({ item, selected, onOpen }) {
+const GALLERY_BREAKPOINTS = [120, 180, 240, 320, 480];
+
+const GalleryItem = memo(function GalleryItem({ item, selected, onOpen }) {
   const type = TYPE_MAP[item.part]?.singular || "wardrobe item";
 
   return (
@@ -178,11 +187,11 @@ function GalleryItem({ item, selected, onOpen }) {
         src={item.thumbnail || item.image}
         alt=""
         sizes="(max-width: 520px) calc(50vw - 16px), (max-width: 860px) calc(33vw - 18px), 180px"
-        breakpoints={[120, 180, 240, 320, 480]}
+        breakpoints={GALLERY_BREAKPOINTS}
       />
     </button>
   );
-}
+});
 
 function TagEditor({ tags, onChange }) {
   const [input, setInput] = useState("");
@@ -363,20 +372,17 @@ function ItemViewer({ item, onClose, onSave, onDelete }) {
   }, [item.id]);
 
   const isDirty = useMemo(() => {
-    const normalizedTags = (tags) => tags.map((tag) => tag.trim()).filter(Boolean);
-    return JSON.stringify({
-      name: draft.name.trim(),
-      part: draft.part,
-      color: draft.color?.toLowerCase() || null,
-      secondaryColor: draft.secondaryColor?.toLowerCase() || null,
-      tags: normalizedTags(draft.tags),
-    }) !== JSON.stringify({
-      name: (item.name || "").trim(),
-      part: item.part,
-      color: item.color?.toLowerCase() || null,
-      secondaryColor: item.secondaryColor?.toLowerCase() || null,
-      tags: normalizedTags(item.tags || []),
-    });
+    if (draft.name.trim() !== (item.name || "").trim()) return true;
+    if (draft.part !== item.part) return true;
+    if ((draft.color?.toLowerCase() || null) !== (item.color?.toLowerCase() || null)) return true;
+    if ((draft.secondaryColor?.toLowerCase() || null) !== (item.secondaryColor?.toLowerCase() || null)) return true;
+    const draftTags = draft.tags.map((tag) => tag.trim()).filter(Boolean);
+    const itemTags = (item.tags || []).map((tag) => tag.trim()).filter(Boolean);
+    if (draftTags.length !== itemTags.length) return true;
+    for (let i = 0; i < draftTags.length; i += 1) {
+      if (draftTags[i] !== itemTags[i]) return true;
+    }
+    return false;
   }, [draft, item]);
 
   const nudgeUnsaved = useCallback(() => {
@@ -420,6 +426,7 @@ function ItemViewer({ item, onClose, onSave, onDelete }) {
   }, [isDirty]);
 
   useEffect(() => {
+    samplingCanvasRef.current = null;
     setSampling(null);
     setSampleStatus("");
     setPalette(item.palette || []);
@@ -444,13 +451,17 @@ function ItemViewer({ item, onClose, onSave, onDelete }) {
   };
 
   const handleImageLoad = (event) => {
-    samplingCanvasRef.current = buildSamplingCanvas(event.currentTarget);
+    samplingCanvasRef.current = null;
     const extracted = extractPalette(event.currentTarget);
     setPalette([...new Set([...(item.palette || []), ...extracted])].slice(0, 5));
   };
 
   const handleImageClick = (event) => {
-    if (!sampling || !samplingCanvasRef.current) return;
+    if (!sampling) return;
+    if (!samplingCanvasRef.current && event.currentTarget.naturalWidth > 0) {
+      samplingCanvasRef.current = buildSamplingCanvas(event.currentTarget);
+    }
+    if (!samplingCanvasRef.current) return;
     const color = sampleImageColor(event.currentTarget, samplingCanvasRef.current, event);
     if (!color) {
       setSampleStatus("That spot is transparent—try directly on the garment.");
@@ -572,7 +583,7 @@ export function App() {
     return () => { cancelled = true; };
   }, []);
 
-  const selectedItem = items.find((item) => item.id === selectedId) || null;
+  const selectedItem = useMemo(() => (selectedId ? items.find((item) => item.id === selectedId) || null : null), [items, selectedId]);
 
   const visibleItems = useMemo(() => {
     const filtered = activeType === "all" ? items : items.filter((item) => item.part === activeType);
@@ -581,22 +592,24 @@ export function App() {
         const typeDifference = (TYPE_ORDER[a.part] ?? 99) - (TYPE_ORDER[b.part] ?? 99);
         if (typeDifference) return typeDifference;
       }
-      return a.id.localeCompare(b.id);
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
   }, [activeType, items]);
 
-  const chooseType = (typeId) => {
+  const closeViewer = useCallback(() => setSelectedId(null), []);
+
+  const chooseType = useCallback((typeId) => {
     setActiveType(typeId);
     setSelectedId(null);
-  };
+  }, []);
 
   // Saved on the Mac, which normalizes the details and returns the stored piece.
-  const saveItem = async ({ id, name, part, color, secondaryColor, tags }) => {
+  const saveItem = useCallback(async ({ id, name, part, color, secondaryColor, tags }) => {
     const saved = await api(`/api/import/wardrobe/${id}`, { method: "PATCH", body: JSON.stringify({ name, part, color, secondaryColor: secondaryColor || null, tags }) });
     setItems((current) => current.map((item) => item.id === saved.id ? saved : item));
-  };
+  }, []);
 
-  const deleteItem = async (id) => {
+  const deleteItem = useCallback(async (id) => {
     if (id.startsWith("import-")) {
       try {
         await api(`/api/import/wardrobe/${id}`, { method: "DELETE" });
@@ -611,7 +624,7 @@ export function App() {
     forgetEdit(id);
     persistDeletedItem(id);
     setSelectedId(null);
-  };
+  }, []);
 
   const addImportedItem = useCallback((newItem) => {
     setItems((current) => current.some((item) => item.id === newItem.id) ? current : [...current, newItem]);
@@ -662,7 +675,7 @@ export function App() {
         )}
       </main>
 
-      {selectedItem && <ItemViewer item={selectedItem} onClose={() => setSelectedId(null)} onSave={saveItem} onDelete={deleteItem} />}
+      {selectedItem && <ItemViewer item={selectedItem} onClose={closeViewer} onSave={saveItem} onDelete={deleteItem} />}
       <WardrobeImportFlow onGarmentApproved={addImportedItem} onModeledApproved={attachImportedModeledImage} />
     </div>
   );

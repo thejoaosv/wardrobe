@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -87,4 +87,63 @@ test("ipx refuses sizes far beyond any screen", () => {
   assert.equal(oversized("/w_640/icon.svg"), false);
   assert.equal(oversized("/_/icon-9999.svg"), false);
   assert.equal(oversized("/s_8000x8000/icon.svg"), true);
+});
+
+test("cached settings invalidate on PATCH and WebP previews persist across restarts", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "wardrobe-cache-test-"));
+  try {
+    const startPlugin = async () => {
+      delete globalThis.__wardrobe;
+      const plugin = wardrobeImportApi({ env: { WARDROBE_DATA_DIR: dir } });
+      await plugin.configResolved({ root: dir });
+      let handler;
+      plugin.configureServer({ middlewares: { use: (fn) => { handler = fn; } } });
+      return (method, url, bodyObj = null, headers = {}) => new Promise((resolve) => {
+        const chunks = [];
+        const resHeaders = {};
+        const res = {
+          statusCode: 200,
+          setHeader(k, v) { resHeaders[k.toLowerCase()] = v; },
+          on() {},
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            resolve({ status: res.statusCode, headers: resHeaders, buf: Buffer.concat(chunks) });
+          },
+        };
+        const payload = bodyObj ? Buffer.from(JSON.stringify(bodyObj)) : null;
+        handler({
+          method,
+          url,
+          headers: { host: "localhost:5173", ...(payload ? { "content-type": "application/json" } : {}), ...headers },
+          [Symbol.asyncIterator]: async function* () { if (payload) yield payload; },
+        }, res, () => resolve({ status: "next" }));
+      });
+    };
+
+    const call1 = await startPlugin();
+    const initial = JSON.parse((await call1("GET", "/api/import/settings")).buf.toString("utf8"));
+    assert.equal(initial.checks, "thorough");
+    await call1("PATCH", "/api/import/settings", { checks: "fast" });
+    const updated = JSON.parse((await call1("GET", "/api/import/settings")).buf.toString("utf8"));
+    assert.equal(updated.checks, "fast");
+
+    // Seed a library PNG and request a ?w=128 WebP preview; verify disk cache persists across plugin restart.
+    const png = await sharp({ create: { width: 256, height: 256, channels: 4, background: { r: 20, g: 40, b: 80, alpha: 1 } } }).png().toBuffer();
+    await mkdir(path.join(dir, "imported"), { recursive: true });
+    await writeFile(path.join(dir, "imported", "test-piece.png"), png);
+    const first = await call1("GET", "/api/import/library/test-piece.png?w=128");
+    assert.equal(first.status, 200);
+    assert.equal(first.headers["content-type"], "image/webp");
+    const cachedFiles = await readdir(path.join(dir, ".cache", "previews"));
+    assert.ok(cachedFiles.some((name) => name.endsWith(".webp")));
+
+    const call2 = await startPlugin();
+    const second = await call2("GET", "/api/import/library/test-piece.png?w=128");
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.buf, first.buf);
+    const notModified = await call2("GET", "/api/import/library/test-piece.png?w=128", null, { "if-none-match": second.headers.etag });
+    assert.equal(notModified.status, 304);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

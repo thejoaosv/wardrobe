@@ -54,10 +54,11 @@ export function missingWords(expected, transcribed) {
 }
 
 // Reviews are smaller than the originals, and transparent cutouts go on a light backdrop so the reviewer sees the edges.
+// Encoded straight to JPEG so openai-provider sends them directly without a PNG round-trip.
 // Kept per input buffer, so the person and garment references aren't re-encoded on every attempt.
 const previews = new WeakMap();
 const preview = (bytes) => {
-  if (!previews.has(bytes)) previews.set(bytes, sharp(bytes).rotate().resize(1024, 1024, { fit: "inside", withoutEnlargement: true }).flatten({ background: "#e8e8e8" }).png().toBuffer());
+  if (!previews.has(bytes)) previews.set(bytes, sharp(bytes).rotate().resize(1024, 1024, { fit: "inside", withoutEnlargement: true }).flatten({ background: "#e8e8e8" }).jpeg({ quality: 85 }).toBuffer());
   return previews.get(bytes);
 };
 

@@ -54,8 +54,8 @@ async function request(url, init, timeout) {
 }
 
 // Vision only reads the picture, so photos travel as JPEG, a fraction of the PNG's size. Edits keep PNG for alpha.
-const visionJpeg = (image) => sharp(image).flatten({ background: "#e8e8e8" }).jpeg({ quality: 85 }).toBuffer();
-const isJpeg = (bytes) => bytes[0] === 0xff && bytes[1] === 0xd8;
+const isJpeg = (bytes) => bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8;
+const visionJpeg = (image) => (isJpeg(image) ? image : sharp(image).flatten({ background: "#e8e8e8" }).jpeg({ quality: 85 }).toBuffer());
 
 export function createAIProvider(setting) {
   const baseUrl = () => setting("OPENAI_API_BASE_URL", "https://api.openai.com/v1").replace(/\/$/, "");
@@ -112,18 +112,20 @@ export function createAIProvider(setting) {
     const dir = await mkdtemp(path.join(tmpdir(), "wardrobe-codex-"));
     try {
       const imageArgs = [];
-      for (const [index, image] of images.entries()) {
+      const writes = images.map((image, index) => {
         const file = path.join(dir, `image-${index + 1}.${isJpeg(image) ? "jpg" : "png"}`);
-        await writeFile(file, image);
         imageArgs.push(`--image=${file}`);
-      }
+        return writeFile(file, image);
+      });
       const args = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", sandbox, "-C", dir,
         "-c", `model_reasoning_effort="${effort || setting("CODEX_REASONING_EFFORT", "low")}"`, "-o", path.join(dir, "last.txt"), ...imageArgs];
       if (model) args.push("-m", model);
       if (schema) {
-        await writeFile(path.join(dir, "schema.json"), JSON.stringify(schema));
-        args.push("--output-schema", path.join(dir, "schema.json"));
+        const schemaPath = path.join(dir, "schema.json");
+        writes.push(writeFile(schemaPath, JSON.stringify(schema)));
+        args.push("--output-schema", schemaPath);
       }
+      if (writes.length) await Promise.all(writes);
       let threadId = null;
       await new Promise((resolve, reject) => {
         const child = spawn(setting("CODEX_BIN", "codex"), args, { stdio: ["pipe", "pipe", "pipe"] });

@@ -137,6 +137,9 @@ button { font: inherit; }
   padding: 10px;
   background: transparent;
   cursor: zoom-in;
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px 230px;
   transition: border-color 160ms ease;
 }
 

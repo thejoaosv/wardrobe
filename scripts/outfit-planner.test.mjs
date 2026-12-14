@@ -3,7 +3,7 @@ import test from "node:test";
 import sharp from "sharp";
 import { IMAGE_INPUT_LIMIT, buildTryOnPrompt, garmentSheet, hasTransparentBackground, tryOnReferences } from "./import-job-api.mjs";
 import { pickModels } from "./openai-provider.mjs";
-import { duplicateCombos, historyFor, includeIssues, layerIssues, pairIssues, planIssues, repeatedGarments, restyleIssues, rotationIssues, swapIssues, validatePlan } from "./outfit-planner.mjs";
+import { duplicateCombos, historyFor, includeIssues, layerIssues, pairIssues, planIssues, repeatedGarments, repeatedGarmentsForAll, restyleIssues, rotationIssues, swapIssues, validatePlan } from "./outfit-planner.mjs";
 
 const items = [
   { id: "tee", part: "upperbody" },
@@ -186,4 +186,18 @@ test("pair and restyle rules give way when the wardrobe can't avoid them", () =>
   const days = [{ date: "2026-11-19", avoid: [["tee", "jeans"]] }];
   assert.deepEqual(restyleIssues(days, [plan("2026-11-19", ["shirt", "jeans"])], small), []);
   assert.match(restyleIssues(days, [plan("2026-11-19", ["shirt", "jeans"])], bigger)[0], /only 1 piece/);
+});
+
+test("repeatedGarmentsForAll matches repeatedGarments for every date", () => {
+  const plans = {
+    "2026-11-14": plan("2026-11-14", ["tee", "jeans"]),
+    "2026-11-16": plan("2026-11-16", ["shirt", "jeans"]),
+    "2026-11-17": plan("2026-11-17", ["tee", "jeans"]),
+    "2026-11-18": plan("2026-11-18", ["shirt", "jeans"]),
+    "2026-11-25": plan("2026-11-25", ["tee", "chinos"]),
+  };
+  const all = repeatedGarmentsForAll(plans, items);
+  for (const date of Object.keys(plans)) {
+    assert.deepEqual(all.get(date), repeatedGarments(plans, date, items));
+  }
 });

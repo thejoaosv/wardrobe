@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowCounterClockwise, Check, Plus, SpinnerGap, Trash, UploadSimple, WarningCircle, X } from "@phosphor-icons/react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowCounterClockwise } from "@phosphor-icons/react/dist/csr/ArrowCounterClockwise";
+import { Check } from "@phosphor-icons/react/dist/csr/Check";
+import { Plus } from "@phosphor-icons/react/dist/csr/Plus";
+import { SpinnerGap } from "@phosphor-icons/react/dist/csr/SpinnerGap";
+import { Trash } from "@phosphor-icons/react/dist/csr/Trash";
+import { UploadSimple } from "@phosphor-icons/react/dist/csr/UploadSimple";
+import { WarningCircle } from "@phosphor-icons/react/dist/csr/WarningCircle";
+import { X } from "@phosphor-icons/react/dist/csr/X";
 import "./import-flow.css";
 
 const API = "/api/import/jobs";
@@ -198,13 +205,21 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved }) {
     const tick = async () => {
       try {
         const pending = searchingRef.current;
-        if (Object.keys(pending).length) {
-          const detections = await api("/api/import/detections");
+        const hasPending = Object.keys(pending).length > 0;
+        const [detections, storedJobs] = await Promise.all([
+          hasPending ? api("/api/import/detections") : Promise.resolve(null),
+          api(API),
+        ]);
+        if (cancelled) return;
+        if (detections) {
           // One missing from the list finished and found pieces a while ago.
-          const finished = Object.keys(pending).map((id) => detections.find((detection) => detection.id === id) || { id, status: "done", found: 1 }).filter((detection) => detection.status !== "working");
-          if (cancelled) return;
+          const byId = new Map(detections.map((detection) => [detection.id, detection]));
+          const finished = Object.keys(pending)
+            .map((id) => byId.get(id) || { id, status: "done", found: 1 })
+            .filter((detection) => detection.status !== "working");
           if (finished.length) {
-            setSearching((current) => Object.fromEntries(Object.entries(current).filter(([id]) => !finished.some((detection) => detection.id === id))));
+            const finishedIds = new Set(finished.map((detection) => detection.id));
+            setSearching((current) => Object.fromEntries(Object.entries(current).filter(([id]) => !finishedIds.has(id))));
             for (const detection of finished) {
               if (detection.status === "failed") setError(detection.error || `Couldn’t read ${pending[detection.id]}.`);
               else if (!detection.found) { setNotice({ tone: "complete", text: "No clothing detected", detail: `We couldn’t find a distinct wearable item in ${pending[detection.id]}. Try a clearer or more tightly framed image.` }); setOpen(true); }
@@ -213,8 +228,7 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved }) {
             }
           }
         }
-        const storedJobs = await api(API);
-        if (!cancelled) applyJobs(storedJobs);
+        applyJobs(storedJobs);
       } catch (requestError) { if (!cancelled) setError(requestError.message); }
       if (!cancelled) timer = setTimeout(tick, 1500);
     };
@@ -227,14 +241,19 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved }) {
     const images = [...files].filter((file) => file.type.startsWith("image/"));
     if (!images.length) return;
     setDragging(false); setError(""); setNotice(null);
-    for (const file of images) {
+    const queue = [...images];
+    const uploadOne = async (file) => {
       try {
         const imageDataUrl = await uploadDataUrl(file);
         // Searched in the background like the phone's uploads, so a closed tab or a long search loses nothing.
         const detection = await api(API, { method: "POST", body: JSON.stringify({ imageDataUrl, clientId: clientId(), background: true }) });
         setSearching((current) => ({ ...current, [detection.id]: file.name }));
       } catch (requestError) { setError(requestError.message); }
-    }
+    };
+    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+      while (queue.length) await uploadOne(queue.shift());
+    });
+    await Promise.all(workers);
   }, [setup]);
 
   useEffect(() => {

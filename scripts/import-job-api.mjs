@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -8,7 +8,7 @@ import { reviewCutout, reviewDetection, reviewWorn, untilApproved, withFeedback 
 import { createAIProvider } from "./openai-provider.mjs";
 import { parseChangelog } from "./changelog.mjs";
 import { createKeyedLock, createQueue } from "./queue.mjs";
-import { DATE, DEFAULT_WEARS, PALETTES, WEATHERS, buildPlanPrompt, historyFor, includeIssues, layerIssues, pairIssues, planIssues, planSchema, repeatedGarments, restyleIssues, rotationIssues, swapIssues, validatePlan } from "./outfit-planner.mjs";
+import { DATE, DEFAULT_WEARS, PALETTES, WEATHERS, buildPlanPrompt, historyFor, includeIssues, layerIssues, pairIssues, planIssues, planSchema, repeatedGarmentsForAll, restyleIssues, rotationIssues, swapIssues, validatePlan } from "./outfit-planner.mjs";
 
 const API_ROOT = "/api/import/jobs";
 const ASSET_ROOT = "/api/import/assets";
@@ -33,6 +33,14 @@ function json(res, status, value) {
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
   res.end(JSON.stringify(value));
+}
+
+function jsonBuffer(res, status, buffer) {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Length", buffer.length);
+  res.end(buffer);
 }
 
 async function body(req, limit = 25 * 1024 * 1024) {
@@ -97,7 +105,11 @@ function normalizeBoundingBox(value = {}) {
 
 // 2048px is more than the AI uses; bigger photos only make every copy, upload and preview slower.
 async function normalizeImage(bytes) {
-  return sharp(bytes).rotate().resize(2048, 2048, { fit: "inside", withoutEnlargement: true }).toColorspace("srgb").png().toBuffer();
+  const meta = await sharp(bytes).metadata();
+  if (meta.format === "png" && (!meta.orientation || meta.orientation === 1) && meta.width <= 2048 && meta.height <= 2048 && meta.space === "srgb") {
+    return bytes;
+  }
+  return sharp(bytes).rotate().resize(2048, 2048, { fit: "inside", withoutEnlargement: true }).toColorspace("srgb").png({ compressionLevel: 3 }).toBuffer();
 }
 
 // Photos kept on disk have no alpha to keep, so JPEG stores them in a fraction of the PNG's size. Cutouts stay PNG.
@@ -108,9 +120,9 @@ const previewWidth = (url) => {
   return Number.isInteger(width) && width >= 64 && width <= 2048 ? width : null;
 };
 
-// bytes is the already normalized photo.
-async function cropDetectedItem(normalized, boundingBox) {
-  const { width, height } = await sharp(normalized).metadata();
+// bytes is the already normalized photo (or pre-decoded raw { data, info } when cropping multiple items).
+async function cropDetectedItem(normalized, boundingBox, rawSource = null) {
+  const { width, height } = rawSource ? rawSource.info : await sharp(normalized).metadata();
   const box = normalizeBoundingBox(boundingBox);
   const rawLeft = (box.x / 1000) * width;
   const rawTop = (box.y / 1000) * height;
@@ -121,7 +133,8 @@ async function cropDetectedItem(normalized, boundingBox) {
   const top = Math.max(0, Math.floor(rawTop - padding));
   const right = Math.min(width, Math.ceil(rawLeft + rawWidth + padding));
   const bottom = Math.min(height, Math.ceil(rawTop + rawHeight + padding));
-  return sharp(normalized).extract({ left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) }).png().toBuffer();
+  const source = rawSource ? sharp(rawSource.data, { raw: rawSource.info }) : sharp(normalized);
+  return source.extract({ left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) }).png({ compressionLevel: 2 }).toBuffer();
 }
 
 // The key farthest from both of the garment's colors, so a white tee's green logo doesn't get a green backdrop.
@@ -184,9 +197,63 @@ function cleanupTolerance(value) {
   return Number.isFinite(parsed) ? Math.max(18, Math.min(110, Math.round(parsed))) : 46;
 }
 
-function removeKeyedSpill(data, index, keyedChannels, neutralLevel) {
-  let remaining = Math.ceil(keyedChannels.reduce((total, channel) => total + data[index + channel], 0) - (neutralLevel * keyedChannels.length));
-  let active = keyedChannels.filter((channel) => data[index + channel] > 0);
+function parseChromaChannels(key) {
+  const tr = Number.parseInt(key.slice(1, 3), 16);
+  const tg = Number.parseInt(key.slice(3, 5), 16);
+  const tb = Number.parseInt(key.slice(5, 7), 16);
+  const target = [tr, tg, tb];
+  const keyed = [];
+  const neutral = [];
+  for (let i = 0; i < 3; i += 1) {
+    if (target[i] > 200) keyed.push(i);
+    else if (target[i] < 55) neutral.push(i);
+  }
+  return { tr, tg, tb, keyed, neutral };
+}
+
+function removeKeyedSpillFast(data, index, keyed, neutralLevel) {
+  const kLen = keyed.length;
+  if (kLen === 1) {
+    const c0 = index + keyed[0];
+    const remaining = Math.ceil(data[c0] - neutralLevel);
+    if (remaining > 0) data[c0] = data[c0] > remaining ? data[c0] - remaining : 0;
+    return;
+  }
+  if (kLen === 2) {
+    const c0 = index + keyed[0];
+    const c1 = index + keyed[1];
+    let v0 = data[c0];
+    let v1 = data[c1];
+    let remaining = Math.ceil((v0 + v1) - (neutralLevel * 2));
+    while (remaining > 0 && (v0 > 0 || v1 > 0)) {
+      if (v0 > 0 && v1 > 0) {
+        const share = Math.ceil(remaining * 0.5);
+        const r0 = v0 < share ? v0 : (share < remaining ? share : remaining);
+        v0 -= r0;
+        remaining -= r0;
+        if (remaining > 0) {
+          const r1 = v1 < share ? v1 : (share < remaining ? share : remaining);
+          v1 -= r1;
+          remaining -= r1;
+        }
+      } else if (v0 > 0) {
+        const r0 = v0 < remaining ? v0 : remaining;
+        v0 -= r0;
+        remaining -= r0;
+      } else {
+        const r1 = v1 < remaining ? v1 : remaining;
+        v1 -= r1;
+        remaining -= r1;
+      }
+    }
+    data[c0] = v0;
+    data[c1] = v1;
+    return;
+  }
+  let sum = 0;
+  for (let i = 0; i < kLen; i += 1) sum += data[index + keyed[i]];
+  let remaining = Math.ceil(sum - (neutralLevel * kLen));
+  let active = keyed.filter((channel) => data[index + channel] > 0);
   while (remaining > 0 && active.length) {
     const share = Math.ceil(remaining / active.length);
     const next = [];
@@ -200,6 +267,44 @@ function removeKeyedSpill(data, index, keyedChannels, neutralLevel) {
   }
 }
 
+function makeSpillComputer(keyed, neutral) {
+  const kLen = keyed.length;
+  const nLen = neutral.length;
+  if (kLen === 1 && nLen === 2) {
+    const k0 = keyed[0], n0 = neutral[0], n1 = neutral[1];
+    return {
+      levels: (data, idx) => {
+        const neutralLevel = (data[idx + n0] + data[idx + n1]) * 0.5;
+        return [data[idx + k0], neutralLevel];
+      },
+      spill: (data, idx) => data[idx + k0] - (data[idx + n0] + data[idx + n1]) * 0.5,
+    };
+  }
+  if (kLen === 2 && nLen === 1) {
+    const k0 = keyed[0], k1 = keyed[1], n0 = neutral[0];
+    return {
+      levels: (data, idx) => [(data[idx + k0] + data[idx + k1]) * 0.5, data[idx + n0]],
+      spill: (data, idx) => (data[idx + k0] + data[idx + k1]) * 0.5 - data[idx + n0],
+    };
+  }
+  return {
+    levels: (data, idx) => {
+      let ks = 0;
+      for (let i = 0; i < kLen; i += 1) ks += data[idx + keyed[i]];
+      let ns = 0;
+      for (let i = 0; i < nLen; i += 1) ns += data[idx + neutral[i]];
+      return [ks / kLen, ns / nLen];
+    },
+    spill: (data, idx) => {
+      let ks = 0;
+      for (let i = 0; i < kLen; i += 1) ks += data[idx + keyed[i]];
+      let ns = 0;
+      for (let i = 0; i < nLen; i += 1) ns += data[idx + neutral[i]];
+      return (ks / kLen) - (ns / nLen);
+    },
+  };
+}
+
 // Marks the backdrop and the pixels around it: everything reachable from a fully transparent pixel through pixels
 // that look like backdrop (keyish(index), e.g. shading of the key color), plus `radius` px around that for the
 // blended edge. Chroma spill can only sit there; cleaning it anywhere else eats into the garment itself, e.g. navy
@@ -210,90 +315,294 @@ export function edgeBand(data, width, height, keyish = () => false, radius = 4) 
   const queue = new Int32Array(size);
   let head = 0;
   let tail = 0;
-  for (let pixel = 0; pixel < size; pixel += 1) if (data[pixel * 4 + 3] === 0) { region[pixel] = 1; queue[tail++] = pixel; }
-  const visit = (next) => {
-    if (region[next] || !keyish(next * 4)) return;
-    region[next] = 1;
-    queue[tail++] = next;
-  };
+  // Pass 1: mark all fully transparent pixels in region.
+  for (let pixel = 0, idx = 3; pixel < size; pixel += 1, idx += 4) {
+    if (data[idx] === 0) region[pixel] = 1;
+  }
+  // Pass 2: seed BFS only from opaque pixels directly adjacent to transparent ones (frontier only).
+  // Transparent interior pixels (often 60%+ of the image) never need to enter the queue.
+  const wMinus1 = width - 1;
+  const hMinus1 = height - 1;
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const p = row + x;
+      if (region[p]) continue;
+      if (
+        (x > 0 && region[p - 1])
+        || (x < wMinus1 && region[p + 1])
+        || (y > 0 && region[p - width])
+        || (y < hMinus1 && region[p + width])
+      ) {
+        if (keyish(p << 2)) {
+          region[p] = 1;
+          queue[tail++] = p;
+        }
+      }
+    }
+  }
+  const lastRowStart = size - width;
   while (head < tail) {
     const pixel = queue[head++];
     const x = pixel % width;
-    if (x > 0) visit(pixel - 1);
-    if (x < width - 1) visit(pixel + 1);
-    if (pixel >= width) visit(pixel - width);
-    if (pixel < size - width) visit(pixel + width);
+    if (x > 0) {
+      const n = pixel - 1;
+      if (!region[n] && keyish(n << 2)) { region[n] = 1; queue[tail++] = n; }
+    }
+    if (x < wMinus1) {
+      const n = pixel + 1;
+      if (!region[n] && keyish(n << 2)) { region[n] = 1; queue[tail++] = n; }
+    }
+    if (pixel >= width) {
+      const n = pixel - width;
+      if (!region[n] && keyish(n << 2)) { region[n] = 1; queue[tail++] = n; }
+    }
+    if (pixel < lastRowStart) {
+      const n = pixel + width;
+      if (!region[n] && keyish(n << 2)) { region[n] = 1; queue[tail++] = n; }
+    }
   }
-  // A sliding-window count along each row, then along each column of that, is a square dilation in linear time.
-  const dilate = (source, length, lines, at) => {
-    const out = new Uint8Array(source.length);
-    for (let line = 0; line < lines; line += 1) {
-      let count = 0;
-      for (let index = 0; index < Math.min(radius, length); index += 1) count += source[at(line, index)];
-      for (let index = 0; index < length; index += 1) {
-        if (index + radius < length) count += source[at(line, index + radius)];
-        if (index - radius - 1 >= 0) count -= source[at(line, index - radius - 1)];
-        out[at(line, index)] = count > 0 ? 1 : 0;
+  // Cache-friendly separable linear-time square dilation with branchless interior loops.
+  const horiz = new Uint8Array(size);
+  const initW = radius < width ? radius : width;
+  const midStartX = radius + 1;
+  const midEndX = width - radius;
+  const rPlus1 = radius + 1;
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    let count = 0;
+    for (let x = 0; x < initW; x += 1) count += region[row + x];
+    if (midStartX < midEndX) {
+      for (let x = 0; x < midStartX; x += 1) {
+        if (x + radius < width) count += region[row + x + radius];
+        if (count > 0) horiz[row + x] = 1;
+      }
+      for (let x = midStartX; x < midEndX; x += 1) {
+        count += region[row + x + radius] - region[row + x - rPlus1];
+        if (count > 0) horiz[row + x] = 1;
+      }
+      for (let x = midEndX; x < width; x += 1) {
+        if (x - rPlus1 >= 0) count -= region[row + x - rPlus1];
+        if (count > 0) horiz[row + x] = 1;
+      }
+    } else {
+      for (let x = 0; x < width; x += 1) {
+        if (x + radius < width) count += region[row + x + radius];
+        if (x - rPlus1 >= 0) count -= region[row + x - rPlus1];
+        if (count > 0) horiz[row + x] = 1;
       }
     }
-    return out;
-  };
-  return dilate(dilate(region, width, height, (y, x) => y * width + x), height, width, (x, y) => y * width + x);
+  }
+  const out = new Uint8Array(size);
+  const colCounts = new Int32Array(width);
+  const initH = radius < height ? radius : height;
+  for (let y = 0; y < initH; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) colCounts[x] += horiz[row + x];
+  }
+  // Merged single-pass per row: update colCounts (add/sub) and write out[row + x] in one sweep.
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    const addY = y + radius;
+    const subY = y - rPlus1;
+    if (addY < height && subY >= 0) {
+      const addRow = addY * width;
+      const subRow = subY * width;
+      for (let x = 0; x < width; x += 1) {
+        const c = colCounts[x] + horiz[addRow + x] - horiz[subRow + x];
+        colCounts[x] = c;
+        if (c > 0) out[row + x] = 1;
+      }
+    } else if (addY < height) {
+      const addRow = addY * width;
+      for (let x = 0; x < width; x += 1) {
+        const c = colCounts[x] + horiz[addRow + x];
+        colCounts[x] = c;
+        if (c > 0) out[row + x] = 1;
+      }
+    } else if (subY >= 0) {
+      const subRow = subY * width;
+      for (let x = 0; x < width; x += 1) {
+        const c = colCounts[x] - horiz[subRow + x];
+        colCounts[x] = c;
+        if (c > 0) out[row + x] = 1;
+      }
+    } else {
+      for (let x = 0; x < width; x += 1) {
+        if (colCounts[x] > 0) out[row + x] = 1;
+      }
+    }
+  }
+  return out;
 }
 
-// How far a pixel leans toward the key's channels; garments' own colors stay well below STRONG_SPILL.
-const spillAt = (data, index, keyedChannels, neutralChannels) => keyedChannels.reduce((total, channel) => total + data[index + channel], 0) / keyedChannels.length
-  - neutralChannels.reduce((total, channel) => total + data[index + channel], 0) / neutralChannels.length;
 const STRONG_SPILL = 60;
 
 // Removes keyed spill from the opaque pixels of an RGBA buffer that sit in the edge band.
-function removeEdgeSpill(data, band, keyedChannels, neutralChannels) {
-  for (let index = 0; index < data.length; index += 4) {
-    if (data[index + 3] === 0 || !band[index / 4]) continue;
-    const keyedLevel = keyedChannels.reduce((total, channel) => total + data[index + channel], 0) / keyedChannels.length;
-    const neutralLevel = neutralChannels.reduce((total, channel) => total + data[index + channel], 0) / neutralChannels.length;
-    if (keyedLevel - neutralLevel > 0) removeKeyedSpill(data, index, keyedChannels, neutralLevel);
+function removeEdgeSpill(data, band, keyed, neutral) {
+  const kLen = keyed.length;
+  const nLen = neutral.length;
+  if (kLen === 1 && nLen === 2) {
+    const k0 = keyed[0], n0 = neutral[0], n1 = neutral[1];
+    for (let pixel = 0, index = 0; index < data.length; pixel += 1, index += 4) {
+      if (data[index + 3] === 0 || !band[pixel]) continue;
+      const neutralLevel = (data[index + n0] + data[index + n1]) * 0.5;
+      const c0 = index + k0;
+      const diff = data[c0] - neutralLevel;
+      if (diff > 0) {
+        const remaining = Math.ceil(diff);
+        data[c0] = data[c0] > remaining ? data[c0] - remaining : 0;
+      }
+    }
+    return;
   }
+  if (kLen === 2 && nLen === 1) {
+    const k0 = keyed[0], k1 = keyed[1], n0 = neutral[0];
+    for (let pixel = 0, index = 0; index < data.length; pixel += 1, index += 4) {
+      if (data[index + 3] === 0 || !band[pixel]) continue;
+      const neutralLevel = data[index + n0];
+      if ((data[index + k0] + data[index + k1]) * 0.5 > neutralLevel) {
+        removeKeyedSpillFast(data, index, keyed, neutralLevel);
+      }
+    }
+    return;
+  }
+  const { levels } = makeSpillComputer(keyed, neutral);
+  for (let pixel = 0, index = 0; index < data.length; pixel += 1, index += 4) {
+    if (data[index + 3] === 0 || !band[pixel]) continue;
+    const [keyedLevel, neutralLevel] = levels(data, index);
+    if (keyedLevel > neutralLevel) removeKeyedSpillFast(data, index, keyed, neutralLevel);
+  }
+}
+
+async function frameTransparentGarmentRaw(data, info, canvasSize = 1024, occupancy = 0.88) {
+  const { width, height } = info;
+  const rowStride = width * 4;
+  let minY = -1;
+  topScan: for (let y = 0; y < height; y += 1) {
+    for (let idx = y * rowStride + 3, end = (y + 1) * rowStride; idx < end; idx += 4) {
+      if (data[idx] > 8) { minY = y; break topScan; }
+    }
+  }
+  if (minY === -1) throw new Error("Background removal did not leave a visible garment");
+  let maxY = minY;
+  bottomScan: for (let y = height - 1; y >= minY; y -= 1) {
+    for (let idx = y * rowStride + 3, end = (y + 1) * rowStride; idx < end; idx += 4) {
+      if (data[idx] > 8) { maxY = y; break bottomScan; }
+    }
+  }
+  let minX = width;
+  let maxX = -1;
+  for (let y = minY; y <= maxY; y += 1) {
+    const rowBase = y * rowStride;
+    for (let x = 0; x < minX; x += 1) {
+      if (data[rowBase + (x << 2) + 3] > 8) { minX = x; break; }
+    }
+    for (let x = width - 1; x > maxX; x -= 1) {
+      if (data[rowBase + (x << 2) + 3] > 8) { maxX = x; break; }
+    }
+    if (minX === 0 && maxX === width - 1) break;
+  }
+
+  const targetSize = Math.max(1, Math.round(canvasSize * Math.max(0.5, Math.min(0.96, occupancy))));
+  const resized = await sharp(data, { raw: info })
+    .extract({ left: minX, top: minY, width: maxX - minX + 1, height: maxY - minY + 1 })
+    .resize(targetSize, targetSize, { fit: "inside", withoutEnlargement: false })
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const rw = resized.info.width;
+  const rh = resized.info.height;
+  const left = Math.floor((canvasSize - rw) / 2);
+  const top = Math.floor((canvasSize - rh) / 2);
+  const canvas = Buffer.alloc(canvasSize * canvasSize * 4);
+  const rowBytes = rw * 4;
+  const dstStride = canvasSize * 4;
+  const leftBytes = left * 4;
+  for (let y = 0; y < rh; y += 1) {
+    resized.data.copy(canvas, (top + y) * dstStride + leftBytes, y * rowBytes, (y + 1) * rowBytes);
+  }
+  return { data: canvas, info: { width: canvasSize, height: canvasSize, channels: 4 } };
+}
+
+function verifyNoChromaSpillRaw(data, info, keyed, neutral, existingBand = null) {
+  const { spill, levels } = makeSpillComputer(keyed, neutral);
+  // Only the backdrop's edge can carry spill; the garment's own colors may lean toward the key.
+  const band = existingBand || edgeBand(data, info.width, info.height, (index) => spill(data, index) > STRONG_SPILL);
+  let contaminatedPixels = 0;
+  let maxSpill = 0;
+  for (let pixel = 0, index = 0; index < data.length; pixel += 1, index += 4) {
+    if (data[index + 3] === 0 || !band[pixel]) continue;
+    const [keyedLevel, neutralLevel] = levels(data, index);
+    const amount = keyedLevel > neutralLevel ? keyedLevel - neutralLevel : 0;
+    if (amount > maxSpill) maxSpill = amount;
+    if (amount > 1.5) contaminatedPixels += 1;
+  }
+  return { contaminatedPixels, maxSpill };
 }
 
 export async function processChromaBackground(bytes, key, options = {}) {
   const tolerance = cleanupTolerance(options.tolerance);
   const feather = 80;
-  const target = [1, 3, 5].map((offset) => Number.parseInt(key.slice(offset, offset + 2), 16));
-  const keyedChannels = target.map((channel, index) => channel > 200 ? index : null).filter((index) => index !== null);
-  const neutralChannels = target.map((channel, index) => channel < 55 ? index : null).filter((index) => index !== null);
+  const toleranceSq = tolerance * tolerance;
+  const featherLimit = tolerance + feather;
+  const featherLimitSq = featherLimit * featherLimit;
+  const { tr, tg, tb, keyed, neutral } = parseChromaChannels(key);
+  const { spill: spillOf, levels: levelsOf } = makeSpillComputer(keyed, neutral);
   const { data, info } = await sharp(bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  const keyDistance = (index) => Math.sqrt(
-    ((data[index] - target[0]) ** 2)
-    + ((data[index + 1] - target[1]) ** 2)
-    + ((data[index + 2] - target[2]) ** 2),
-  );
+
   // The backdrop goes first, so the band around it can be found; feathering and spill only touch that band.
-  for (let index = 0; index < data.length; index += 4) if (keyDistance(index) <= tolerance) data.fill(0, index, index + 4);
-  // Backdrop shading beyond the tolerance is reached through near-key or strongly key-tinted pixels.
-  const band = edgeBand(data, info.width, info.height, (index) => keyDistance(index) < tolerance + feather || spillAt(data, index, keyedChannels, neutralChannels) > STRONG_SPILL);
   for (let index = 0; index < data.length; index += 4) {
-    if (data[index + 3] === 0 || !band[index / 4]) continue;
-    const distance = keyDistance(index);
-    if (distance < tolerance + feather) data[index + 3] = Math.round(data[index + 3] * ((distance - tolerance) / feather));
-    const keyedLevel = keyedChannels.reduce((total, channel) => total + data[index + channel], 0) / keyedChannels.length;
-    const neutralLevel = neutralChannels.reduce((total, channel) => total + data[index + channel], 0) / neutralChannels.length;
-    const spill = Math.max(0, keyedLevel - neutralLevel);
+    const dr = data[index] - tr;
+    const dg = data[index + 1] - tg;
+    const db = data[index + 2] - tb;
+    if ((dr * dr + dg * dg + db * db) <= toleranceSq) {
+      data[index] = 0;
+      data[index + 1] = 0;
+      data[index + 2] = 0;
+      data[index + 3] = 0;
+    }
+  }
+  // Backdrop shading beyond the tolerance is reached through near-key or strongly key-tinted pixels.
+  const band = edgeBand(data, info.width, info.height, (index) => {
+    const dr = data[index] - tr;
+    const dg = data[index + 1] - tg;
+    const db = data[index + 2] - tb;
+    return (dr * dr + dg * dg + db * db) < featherLimitSq || spillOf(data, index) > STRONG_SPILL;
+  });
+  for (let pixel = 0, index = 0; index < data.length; pixel += 1, index += 4) {
+    if (data[index + 3] === 0 || !band[pixel]) continue;
+    const dr = data[index] - tr;
+    const dg = data[index + 1] - tg;
+    const db = data[index + 2] - tb;
+    const distSq = dr * dr + dg * dg + db * db;
+    if (distSq < featherLimitSq) {
+      const distance = Math.sqrt(distSq);
+      data[index + 3] = Math.round(data[index + 3] * ((distance - tolerance) / feather));
+    }
+    const [keyedLevel, neutralLevel] = levelsOf(data, index);
+    const spill = keyedLevel - neutralLevel;
     if (spill > 0) {
       const spillAlpha = Math.max(0, 1 - (Math.max(0, spill - 4) / 150));
       data[index + 3] = Math.round(data[index + 3] * spillAlpha);
-      removeKeyedSpill(data, index, keyedChannels, neutralLevel);
+      removeKeyedSpillFast(data, index, keyed, neutralLevel);
     }
-    if (data[index + 3] <= 8) data.fill(0, index, index + 4);
+    if (data[index + 3] <= 8) {
+      data[index] = 0;
+      data[index + 1] = 0;
+      data[index + 2] = 0;
+      data[index + 3] = 0;
+    }
   }
-  removeEdgeSpill(data, band, keyedChannels, neutralChannels);
-  const keyedOutput = await sharp(data, { raw: info }).png().toBuffer();
-  const framedOutput = await frameTransparentGarment(keyedOutput);
-  const { data: framedData, info: framedInfo } = await sharp(framedOutput).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  // Resizing into the frame blends edge pixels again.
-  removeEdgeSpill(framedData, edgeBand(framedData, framedInfo.width, framedInfo.height, (index) => spillAt(framedData, index, keyedChannels, neutralChannels) > STRONG_SPILL), keyedChannels, neutralChannels);
-  const output = await sharp(framedData, { raw: framedInfo }).png().toBuffer();
-  const verification = await verifyNoChromaSpill(output, key);
+  // Stay in raw RGBA across framing, post-resize spill cleanup, and verification — single PNG encode at the end.
+  const framed = await frameTransparentGarmentRaw(data, info);
+  const { data: framedData, info: framedInfo } = framed;
+  // Resizing into the frame blends edge pixels again; clean and verify against the same edge band.
+  const framedBand = edgeBand(framedData, framedInfo.width, framedInfo.height, (index) => spillOf(framedData, index) > STRONG_SPILL);
+  removeEdgeSpill(framedData, framedBand, keyed, neutral);
+  const verification = verifyNoChromaSpillRaw(framedData, framedInfo, keyed, neutral, framedBand);
+  const output = await sharp(framedData, { raw: framedInfo }).png({ compressionLevel: 3 }).toBuffer();
   return { bytes: output, verification, tolerance };
 }
 
@@ -307,56 +616,8 @@ export async function removeChromaBackground(bytes, key, options = {}) {
 
 export async function frameTransparentGarment(bytes, canvasSize = 1024, occupancy = 0.88) {
   const { data, info } = await sharp(bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  let minX = info.width;
-  let minY = info.height;
-  let maxX = -1;
-  let maxY = -1;
-  for (let index = 0, pixel = 0; index < data.length; index += 4, pixel += 1) {
-    if (data[index + 3] <= 8) continue;
-    const x = pixel % info.width;
-    const y = Math.floor(pixel / info.width);
-    minX = Math.min(minX, x);
-    minY = Math.min(minY, y);
-    maxX = Math.max(maxX, x);
-    maxY = Math.max(maxY, y);
-  }
-  if (maxX < minX || maxY < minY) throw new Error("Background removal did not leave a visible garment");
-
-  const trimmed = await sharp(data, { raw: info })
-    .extract({ left: minX, top: minY, width: maxX - minX + 1, height: maxY - minY + 1 })
-    .png()
-    .toBuffer();
-  const targetSize = Math.max(1, Math.round(canvasSize * Math.max(0.5, Math.min(0.96, occupancy))));
-  const resized = await sharp(trimmed)
-    .resize(targetSize, targetSize, { fit: "inside", withoutEnlargement: false })
-    .png()
-    .toBuffer({ resolveWithObject: true });
-  const left = Math.floor((canvasSize - resized.info.width) / 2);
-  const top = Math.floor((canvasSize - resized.info.height) / 2);
-  return sharp({ create: { width: canvasSize, height: canvasSize, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
-    .composite([{ input: resized.data, left, top }])
-    .png()
-    .toBuffer();
-}
-
-async function verifyNoChromaSpill(bytes, key) {
-  const target = [1, 3, 5].map((offset) => Number.parseInt(key.slice(offset, offset + 2), 16));
-  const keyedChannels = target.map((channel, index) => channel > 200 ? index : null).filter((index) => index !== null);
-  const neutralChannels = target.map((channel, index) => channel < 55 ? index : null).filter((index) => index !== null);
-  const { data, info } = await sharp(bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  // Only the backdrop's edge can carry spill; the garment's own colors may lean toward the key.
-  const band = edgeBand(data, info.width, info.height, (index) => spillAt(data, index, keyedChannels, neutralChannels) > STRONG_SPILL);
-  let contaminatedPixels = 0;
-  let maxSpill = 0;
-  for (let index = 0; index < data.length; index += 4) {
-    if (data[index + 3] === 0 || !band[index / 4]) continue;
-    const keyedLevel = keyedChannels.reduce((total, channel) => total + data[index + channel], 0) / keyedChannels.length;
-    const neutralLevel = neutralChannels.reduce((total, channel) => total + data[index + channel], 0) / neutralChannels.length;
-    const spill = Math.max(0, keyedLevel - neutralLevel);
-    maxSpill = Math.max(maxSpill, spill);
-    if (spill > 1.5) contaminatedPixels += 1;
-  }
-  return { contaminatedPixels, maxSpill };
+  const framed = await frameTransparentGarmentRaw(data, info, canvasSize, occupancy);
+  return sharp(framed.data, { raw: framed.info }).png({ compressionLevel: 3 }).toBuffer();
 }
 
 // Turns a generated image into a framed transparent cutout, keying out the chroma backdrop when it has no alpha.
@@ -366,10 +627,36 @@ async function cleanCutout(bytes, chromaKey) {
 
 // True when an image already has a real transparent backdrop (at least 5% fully clear pixels, all four corners clear).
 export async function hasTransparentBackground(bytes) {
-  const { data, info } = await sharp(bytes).ensureAlpha().extractChannel(3).raw().toBuffer({ resolveWithObject: true });
-  const clear = data.reduce((count, alpha) => count + (alpha <= 8 ? 1 : 0), 0);
-  const corners = [0, info.width - 1, (info.height - 1) * info.width, info.height * info.width - 1];
-  return clear / data.length >= 0.05 && corners.every((index) => data[index] <= 8);
+  const meta = await sharp(bytes).metadata();
+  if (!meta.hasAlpha) return false;
+  const { data, info } = await sharp(bytes).extractChannel(3).raw().toBuffer({ resolveWithObject: true });
+  const w = info.width;
+  const h = info.height;
+  if (data[0] > 8 || data[w - 1] > 8 || data[(h - 1) * w] > 8 || data[h * w - 1] > 8) return false;
+  const total = data.length;
+  const needed = Math.ceil(total * 0.05);
+  let clear = 0;
+  for (let i = 0; i < total; i += 1) {
+    if (data[i] <= 8) {
+      clear += 1;
+      if (clear >= needed) return true;
+    } else if (clear + (total - i - 1) < needed) {
+      return false;
+    }
+  }
+  return clear / total >= 0.05;
+}
+
+// Pre-rendered numbered badge overlays for garmentSheet so librsvg doesn't re-parse SVG per tile.
+const sheetLabelCache = new Map();
+function sheetLabel(number) {
+  let promise = sheetLabelCache.get(number);
+  if (!promise) {
+    const svg = Buffer.from(`<svg width="96" height="96"><circle cx="48" cy="48" r="34" fill="#222"/><text x="48" y="62" font-size="40" font-family="Helvetica" font-weight="bold" fill="#fff" text-anchor="middle">${number}</text></svg>`);
+    promise = sharp(svg).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    sheetLabelCache.set(number, promise);
+  }
+  return promise;
 }
 
 // The garments' cutouts on one light sheet, numbered in reading order, for when separate images would pass the input limit.
@@ -378,13 +665,17 @@ export async function garmentSheet(cutouts) {
   const cell = 768;
   const rows = Math.ceil(cutouts.length / columns);
   const tiles = await Promise.all(cutouts.map(async (bytes, index) => {
-    const image = await sharp(bytes).resize(cell - 120, cell - 120, { fit: "inside" }).png().toBuffer();
-    const { width, height } = await sharp(image).metadata();
-    const label = Buffer.from(`<svg width="96" height="96"><circle cx="48" cy="48" r="34" fill="#222"/><text x="48" y="62" font-size="40" font-family="Helvetica" font-weight="bold" fill="#fff" text-anchor="middle">${index + 1}</text></svg>`);
+    const [{ data, info }, label] = await Promise.all([
+      sharp(bytes).resize(cell - 120, cell - 120, { fit: "inside" }).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
+      sheetLabel(index + 1),
+    ]);
     const left = (index % columns) * cell, top = Math.floor(index / columns) * cell;
-    return [{ input: image, left: left + Math.round((cell - width) / 2), top: top + Math.round((cell - height) / 2) }, { input: label, left: left + 12, top: top + 12 }];
+    return [
+      { input: data, raw: { width: info.width, height: info.height, channels: info.channels }, left: left + Math.round((cell - info.width) / 2), top: top + Math.round((cell - info.height) / 2) },
+      { input: label.data, raw: { width: label.info.width, height: label.info.height, channels: label.info.channels }, left: left + 12, top: top + 12 },
+    ];
   }));
-  return sharp({ create: { width: columns * cell, height: rows * cell, channels: 3, background: "#ededed" } }).composite(tiles.flat()).png().toBuffer();
+  return sharp({ create: { width: columns * cell, height: rows * cell, channels: 3, background: "#ededed" } }).composite(tiles.flat()).png({ compressionLevel: 1 }).toBuffer();
 }
 
 const PART_NAMES = { upperbody: "base top", midlayer: "mid layer", wholebody_up: "outer layer", lowerbody: "bottom", shoes: "shoes", accessories_up: "accessory" };
@@ -470,9 +761,9 @@ const DETAILS_SCHEMA = { type: "object", additionalProperties: false, properties
 
 // Re-reads a piece's details from both sides once it has a back: colors, a description covering both, and each side's text.
 async function describeBothSides(ai, record, front, back) {
-  const flat = (bytes) => sharp(bytes).flatten({ background: "#e8e8e8" }).png().toBuffer();
+  const flat = (bytes) => sharp(bytes).flatten({ background: "#e8e8e8" }).jpeg({ quality: 85 }).toBuffer();
   const current = { description: record.description, text: record.text, tags: record.tags, color: record.color, secondaryColor: record.secondaryColor };
-  return ai.json({ kind: "vision", schema: DETAILS_SCHEMA, images: [await flat(front), await flat(back)], prompt: `Image 1 is the front and Image 2 the back of the same piece in a wardrobe app: ${record.name} (${record.part}).
+  return ai.json({ kind: "vision", schema: DETAILS_SCHEMA, images: await Promise.all([flat(front), flat(back)]), prompt: `Image 1 is the front and Image 2 the back of the same piece in a wardrobe app: ${record.name} (${record.part}).
 Its current details: ${JSON.stringify(current)}
 Update them so they describe the whole piece, front and back.
 - description: one or two sentences for a stylist: fabric and weight, fit, warmth, formality, and notable design details on either side.
@@ -495,7 +786,9 @@ async function detectClothes(ai, photo, report, run = untilApproved) {
     make: async (feedback) => {
       if (!feedback.length) report("Finding clothes…");
       const items = (await analyzeClothes(ai, photo, feedback)).map(normalizeMetadata);
-      return Promise.all(items.map(async (metadata) => ({ metadata, crop: await cropDetectedItem(photo, metadata.boundingBox) })));
+      if (!items.length) return [];
+      const rawSource = items.length > 1 ? await sharp(photo).raw().toBuffer({ resolveWithObject: true }) : null;
+      return Promise.all(items.map(async (metadata) => ({ metadata, crop: await cropDetectedItem(photo, metadata.boundingBox, rawSource) })));
     },
     check: async (found) => {
       if (!found.length) return [];
@@ -533,8 +826,23 @@ export function wardrobeImportApi(options = {}) {
   // One stylist at a time: each plans against the outfits the previous one saved, and Codex isn't flooded.
   const planQueue = (shared.planQueue ??= createQueue(1));
   let stylingDir;
+  let previewCacheDir;
   // Small WebP previews of stored PNGs, keyed by file, width and change time.
   const previews = (shared.previews ??= new Map());
+  // Stat metadata for immutable library & outfit image files (evicted on delete/write).
+  const imageStatCache = new Map();
+  // mtime+size-validated JSON file caches + pre-serialized response buffers.
+  const jsonFileCache = new Map();
+  let versionCache = null;
+  let planListCache = null;
+  const waiters = (shared.waiters ??= new Set());
+  const releaseRunning = (key) => {
+    running.delete(key);
+    if (!running.size && waiters.size) {
+      for (const wake of waiters) wake();
+      waiters.clear();
+    }
+  };
   let detectionsDir;
   // Live status lines for running AI work ("Checking the cutout…"), keyed by what they belong to; the app polls them.
   const progress = (shared.progress ??= new Map());
@@ -548,11 +856,44 @@ export function wardrobeImportApi(options = {}) {
   const libraryFile = (url) => path.join(libraryAssetDir, path.basename(url));
   let settingsFile;
 
+  async function readJsonCached(file, fallback, normalize = (v) => v) {
+    let info;
+    try { info = await stat(file); } catch (error) {
+      if (error.code === "ENOENT") {
+        const cached = jsonFileCache.get(file);
+        if (cached && cached.stamp === "ENOENT") return cached;
+        const value = normalize(fallback());
+        const entry = { stamp: "ENOENT", value, jsonBuf: Buffer.from(JSON.stringify(value)) };
+        jsonFileCache.set(file, entry);
+        return entry;
+      }
+      throw error;
+    }
+    const stamp = `${info.mtimeMs}:${info.size}`;
+    const cached = jsonFileCache.get(file);
+    if (cached && cached.stamp === stamp) return cached;
+    const value = normalize(JSON.parse(await readFile(file, "utf8")));
+    const entry = { stamp, value, jsonBuf: Buffer.from(JSON.stringify(value)) };
+    jsonFileCache.set(file, entry);
+    return entry;
+  }
+
+  async function saveJsonFile(file, value) {
+    await atomicJson(file, value);
+    jsonFileCache.delete(file);
+    planListCache = null;
+  }
+
+  async function loadSettingsCached() {
+    return readJsonCached(
+      settingsFile,
+      () => structuredClone(DEFAULT_SETTINGS),
+      (saved) => ({ ...DEFAULT_SETTINGS, ...saved, wears: { ...DEFAULT_WEARS, ...saved.wears } }),
+    );
+  }
+
   async function loadSettings() {
-    try {
-      const saved = JSON.parse(await readFile(settingsFile, "utf8"));
-      return { ...DEFAULT_SETTINGS, ...saved, wears: { ...DEFAULT_WEARS, ...saved.wears } };
-    } catch (error) { if (error.code === "ENOENT") return structuredClone(DEFAULT_SETTINGS); throw error; }
+    return structuredClone((await loadSettingsCached()).value);
   }
 
   // Unknown keys and values are ignored, so an older app can't write anything the server doesn't understand.
@@ -563,7 +904,7 @@ export function wardrobeImportApi(options = {}) {
       for (const [part, wears] of Object.entries(input?.wears && typeof input.wears === "object" ? input.wears : {})) {
         if (PARTS.has(part) && Number.isInteger(wears) && wears >= 1 && wears <= 10) next.wears[part] = wears;
       }
-      await atomicJson(settingsFile, next);
+      await saveJsonFile(settingsFile, next);
       return next;
     });
   }
@@ -572,12 +913,19 @@ export function wardrobeImportApi(options = {}) {
   const withWears = (items, settings) => items.map((item) => (Number.isInteger(item.wears) ? item : { ...item, wears: settings.wears[item.part] ?? 1 }));
 
   // The Fast setting skips the AI reviewer and its retries for image work and detection.
-  const reviewed = async (options) => ((await loadSettings()).checks === "fast" ? untilApproved({ ...options, attempts: 1, check: () => [] }) : untilApproved(options));
+  const reviewed = async (options) => (((await loadSettingsCached()).value).checks === "fast" ? untilApproved({ ...options, attempts: 1, check: () => [] }) : untilApproved(options));
 
-  async function versionInfo() {
-    const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-    const changelog = parseChangelog(await readFile(path.join(root, "CHANGELOG.md"), "utf8").catch(() => ""));
-    return { version: pkg.version, api: API_VERSION, changelog };
+  async function versionInfoCached() {
+    const pkgPath = path.join(root, "package.json");
+    const clPath = path.join(root, "CHANGELOG.md");
+    const [pkgStat, clStat] = await Promise.all([stat(pkgPath), stat(clPath).catch(() => null)]);
+    const stamp = `${pkgStat.mtimeMs}:${pkgStat.size}|${clStat ? `${clStat.mtimeMs}:${clStat.size}` : "0"}`;
+    if (versionCache && versionCache.stamp === stamp) return versionCache;
+    const [pkgText, clText] = await Promise.all([readFile(pkgPath, "utf8"), clStat ? readFile(clPath, "utf8").catch(() => "") : Promise.resolve("")]);
+    const pkg = JSON.parse(pkgText);
+    const value = { version: pkg.version, api: API_VERSION, changelog: parseChangelog(clText) };
+    versionCache = { stamp, value, jsonBuf: Buffer.from(JSON.stringify(value)) };
+    return versionCache;
   }
 
   // The photo of the user that try-ons dress, uploaded from the phone instead of copied onto the Mac.
@@ -633,19 +981,40 @@ export function wardrobeImportApi(options = {}) {
     await atomicJson(path.join(jobsDir, job.id, "job.json"), job);
   }
 
+  async function loadImportedCached() {
+    return readJsonCached(importedFile, () => []);
+  }
+
   async function loadImported() {
-    try { return JSON.parse(await readFile(importedFile, "utf8")); }
-    catch (error) { if (error.code === "ENOENT") return []; throw error; }
+    return structuredClone((await loadImportedCached()).value);
+  }
+
+  async function loadPlansCached() {
+    return readJsonCached(plansFile, () => ({}));
   }
 
   async function loadPlans() {
-    try { return JSON.parse(await readFile(plansFile, "utf8")); }
-    catch (error) { if (error.code === "ENOENT") return {}; throw error; }
+    return structuredClone((await loadPlansCached()).value);
   }
 
-  async function planList(plans) {
-    const items = withWears(await loadImported(), await loadSettings());
-    return Object.values(plans).sort((a, b) => a.date.localeCompare(b.date)).map((plan) => ({ ...plan, repeats: repeatedGarments(plans, plan.date, items) }));
+  async function planList(plans, preloadedItems = null, preloadedSettings = null) {
+    const [rawItems, settings] = preloadedItems && preloadedSettings
+      ? [preloadedItems, preloadedSettings]
+      : await Promise.all([loadImportedCached().then((e) => e.value), loadSettingsCached().then((e) => e.value)]);
+    const items = withWears(rawItems, settings);
+    const repeatsByDate = repeatedGarmentsForAll(plans, items);
+    return Object.values(plans)
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+      .map((plan) => ({ ...plan, repeats: repeatsByDate.get(plan.date) || [] }));
+  }
+
+  async function planListCached() {
+    const [plansEntry, libEntry, settingsEntry] = await Promise.all([loadPlansCached(), loadImportedCached(), loadSettingsCached()]);
+    const stamp = `${plansEntry.stamp}|${libEntry.stamp}|${settingsEntry.stamp}`;
+    if (planListCache && planListCache.stamp === stamp) return planListCache;
+    const value = await planList(plansEntry.value, libEntry.value, settingsEntry.value);
+    planListCache = { stamp, value, jsonBuf: Buffer.from(JSON.stringify(value)) };
+    return planListCache;
   }
 
   async function planOutfits(input) {
@@ -731,7 +1100,7 @@ export function wardrobeImportApi(options = {}) {
         const tried = old ? [...(old.tried || []), old.garmentIds].slice(-5) : undefined;
         fresh[plan.date] = { ...plan, createdAt, ...(tried && { tried }) };
       }
-      await atomicJson(plansFile, fresh);
+      await saveJsonFile(plansFile, fresh);
       await Promise.all(replacedTryOns.map(removeOutfitImage));
       return await planList(fresh);
     });
@@ -744,7 +1113,7 @@ export function wardrobeImportApi(options = {}) {
       const record = records.find((item) => item.id === id);
       if (!record) return null;
       await change(record);
-      await atomicJson(importedFile, records);
+      await saveJsonFile(importedFile, records);
       return record;
     });
   }
@@ -784,9 +1153,9 @@ export function wardrobeImportApi(options = {}) {
     const record = await (async () => {
       if (pendingFile) await writeFile(libraryFile(pendingFile), await photoJpeg(upload));
       return updateRecord(id, (record) => { record[side] = { status: "processing", pending: pendingFile, direction: direction || null }; });
-    })().catch((error) => { running.delete(lock); throw error; });
+    })().catch((error) => { releaseRunning(lock); throw error; });
     if (!record) {
-      running.delete(lock);
+      releaseRunning(lock);
       throw Object.assign(new Error("Imported wardrobe item not found"), { status: 404 });
     }
     const key = `cutout:${id}`;
@@ -844,14 +1213,18 @@ export function wardrobeImportApi(options = {}) {
         });
         if (!updated) removed = true;
         const stale = removed ? [file, sourceFile] : previous;
-        await Promise.all(stale.filter(Boolean).map((name) => rm(libraryFile(name), { force: true })));
+        await Promise.all(stale.filter(Boolean).map((name) => {
+          const target = libraryFile(name);
+          imageStatCache.delete(target);
+          return rm(target, { force: true });
+        }));
       } catch (error) {
         await updateRecord(id, (record) => { if (record[side]?.status === "processing") record[side] = { status: "failed", error: error.message, updatedAt: new Date().toISOString() }; });
         if (pendingFile) await rm(libraryFile(pendingFile), { force: true });
       } finally {
         say(key, null);
       }
-    }).catch(logFailure(`The ${side} cutout of ${id}`)).finally(() => running.delete(lock));
+    }).catch(logFailure(`The ${side} cutout of ${id}`)).finally(() => releaseRunning(lock));
     running.set(lock, task);
     return record;
   }
@@ -860,7 +1233,11 @@ export function wardrobeImportApi(options = {}) {
     let previous = null;
     const record = await updateRecord(id, (record) => { previous = [record.backImage, record.backSourceImage]; record.backImage = null; record.backSourceImage = null; record.back = null; });
     if (!record) throw Object.assign(new Error("Imported wardrobe item not found"), { status: 404 });
-    await Promise.all(previous.filter(Boolean).map((image) => rm(libraryFile(image), { force: true })));
+    await Promise.all(previous.filter(Boolean).map((image) => {
+      const target = libraryFile(image);
+      imageStatCache.delete(target);
+      return rm(target, { force: true });
+    }));
     return record;
   }
 
@@ -901,7 +1278,12 @@ export function wardrobeImportApi(options = {}) {
     }
   }
 
-  const removeOutfitImage = (image) => image && rm(path.join(outfitDir, path.basename(image)), { force: true });
+  const removeOutfitImage = (image) => {
+    if (!image) return;
+    const target = path.join(outfitDir, path.basename(image));
+    imageStatCache.delete(target);
+    return rm(target, { force: true });
+  };
 
   // Saves try-on progress only if the plan still has the same garments; a restyle discards stale results.
   function saveTryOn(date, key, tryOn) {
@@ -911,7 +1293,7 @@ export function wardrobeImportApi(options = {}) {
       if (!plan || plan.garmentIds.join("+") !== key) return await removeOutfitImage(tryOn.image);
       const previous = plan.tryOn?.image;
       plan.tryOn = { ...tryOn, updatedAt: new Date().toISOString() };
-      await atomicJson(plansFile, plans);
+      await saveJsonFile(plansFile, plans);
       if (previous !== plan.tryOn.image) await removeOutfitImage(previous);
     });
   }
@@ -928,7 +1310,7 @@ export function wardrobeImportApi(options = {}) {
       // Reserved before any await so a second request can't start a duplicate generation.
       running.set(lock, null);
       const key = plan.garmentIds.join("+");
-      await saveTryOn(date, key, { status: "processing" }).catch((error) => { running.delete(lock); throw error; });
+      await saveTryOn(date, key, { status: "processing" }).catch((error) => { releaseRunning(lock); throw error; });
       const status = `tryon:${date}`;
       const task = queued(status, async () => {
         try {
@@ -959,27 +1341,41 @@ export function wardrobeImportApi(options = {}) {
         } finally {
           say(status, null);
         }
-      }).catch(logFailure(`The try-on for ${date}`)).finally(() => running.delete(lock));
+      }).catch(logFailure(`The try-on for ${date}`)).finally(() => releaseRunning(lock));
       running.set(lock, task);
     }
-    return planList(await loadPlans());
+    return (await planListCached()).value;
   }
 
   // Held open until every running generation finishes (capped), so a phone's background download can wake it.
-  // gone() is true once the client hung up, so an abandoned wait stops instead of looping for ten minutes.
-  async function waitForWork(since, gone = () => false) {
-    const started = Date.now();
-    while (running.size && !gone() && Date.now() - started < 10 * 60 * 1000) await new Promise((resolve) => setTimeout(resolve, 2000));
+  // Event-driven: resolves immediately when running empties or the client disconnects instead of polling every 2s.
+  async function waitForWork(since, gone = () => false, onClose = null) {
+    if (running.size && !gone()) {
+      await new Promise((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, 10 * 60 * 1000);
+        waiters.add(done);
+        onClose?.(done);
+      });
+    }
     if (gone()) return null;
     // Taken before reading results: the next wait starts here, so nothing finishing in between is missed.
     const cursor = Date.now();
-    const ids = await readdir(jobsDir).catch(() => []);
+    const [ids, plansEntry, libEntry] = await Promise.all([
+      readdir(jobsDir).catch(() => []),
+      loadPlansCached(),
+      loadImportedCached(),
+    ]);
     const jobs = (await Promise.all(ids.map((id) => loadJob(id)))).filter((job) => job && job.status !== "complete");
     const reviews = jobs.filter((job) => [job.stages.crop, job.stages.garment].some((stage) => stage?.status === "review" || stage?.status === "failed")).length;
-    const tryOns = Object.values(await loadPlans())
+    const tryOns = Object.values(plansEntry.value)
       .filter((plan) => plan.tryOn && plan.tryOn.status !== "processing" && Date.parse(plan.tryOn.updatedAt) >= since)
       .map((plan) => ({ date: plan.date, name: plan.name, status: plan.tryOn.status }));
-    const backs = (await loadImported()).flatMap((record) => ["back", "front"]
+    const backs = libEntry.value.flatMap((record) => ["back", "front"]
       .filter((side) => record[side] && record[side].status !== "processing" && Date.parse(record[side].updatedAt) >= since)
       .map((side) => ({ name: record.name, status: record[side].status, side })));
     return { busy: running.size > 0, reviews, tryOns, backs, cursor };
@@ -987,24 +1383,25 @@ export function wardrobeImportApi(options = {}) {
 
   // One review job per detected piece, starting at its crop. The full photo is only context, so each job keeps it as JPEG.
   async function createJobs(photo, detected) {
-    const jobs = [];
-    const original = detected.length ? await photoJpeg(photo) : null;
-    for (const { metadata, crop } of detected) {
+    if (!detected.length) return [];
+    const original = await photoJpeg(photo);
+    return Promise.all(detected.map(async ({ metadata, crop }) => {
       const id = randomUUID();
       const dir = path.join(jobsDir, id);
       await mkdir(dir, { recursive: true });
       const originalFile = "original.jpg";
       const cropFile = "crop.png";
-      await writeFile(path.join(dir, originalFile), original);
-      await writeFile(path.join(dir, cropFile), crop);
+      await Promise.all([
+        writeFile(path.join(dir, originalFile), original),
+        writeFile(path.join(dir, cropFile), crop),
+      ]);
       const now = new Date().toISOString();
       const cropStage = { ...stageState(), status: "review", assetUrl: `${ASSET_ROOT}/${id}/${cropFile}`, updatedAt: now };
       const job = { id, status: "active", metadata, stages: { crop: cropStage, garment: stageState(), modeled: stageState() }, createdAt: now, updatedAt: now, internal: { originalFile, cropFile, originalMime: "image/jpeg" } };
       job.originalAssetUrl = `${ASSET_ROOT}/${id}/${originalFile}`;
       await saveJob(job);
-      jobs.push(job);
-    }
-    return jobs;
+      return job;
+    }));
   }
 
   // Finds clothes in a photo in the background, so a phone that sleeps or loses Wi-Fi mid-way loses nothing.
@@ -1036,7 +1433,7 @@ export function wardrobeImportApi(options = {}) {
       }
     }, (ahead) => report(ahead ? `Waiting in line, ${ahead} ahead…` : "Up next…"));
     running.set(`detect:${id}`, task);
-    task.finally(() => running.delete(`detect:${id}`)).catch(logFailure(`Detection ${id}`));
+    task.finally(() => releaseRunning(`detect:${id}`)).catch(logFailure(`Detection ${id}`));
     return detection;
   }
 
@@ -1074,37 +1471,64 @@ export function wardrobeImportApi(options = {}) {
       (error) => dates.forEach((date) => styling.set(date, { date, status: "failed", error: error.message })),
     ).finally(() => rm(file, { force: true }));
     running.set(key, task);
-    task.finally(() => running.delete(key)).catch(logFailure(`Styling ${dates.join(", ")}`));
+    task.finally(() => releaseRunning(key)).catch(logFailure(`Styling ${dates.join(", ")}`));
     return [...styling.values()];
   }
 
   // Files that change in place are sent with no-cache and an ETag, so the client revalidates and gets a 304 when unchanged.
   async function sendImage(req, res, file, width, cacheControl) {
-    const info = await stat(file);
-    const etag = `W/"${info.size}-${Math.round(info.mtimeMs)}-${width || 0}"`;
+    const isImmutable = cacheControl.includes("immutable");
+    let meta = isImmutable ? imageStatCache.get(file) : null;
+    if (!meta) {
+      const info = await stat(file);
+      meta = { size: info.size, mtimeMs: info.mtimeMs, mtimeUtc: info.mtime.toUTCString() };
+      if (isImmutable) {
+        imageStatCache.set(file, meta);
+        if (imageStatCache.size > 1000) imageStatCache.delete(imageStatCache.keys().next().value);
+      }
+    }
+    const etag = `W/"${meta.size}-${Math.round(meta.mtimeMs)}-${width || 0}"`;
     res.setHeader("Cache-Control", cacheControl);
     res.setHeader("ETag", etag);
-    res.setHeader("Last-Modified", info.mtime.toUTCString());
+    res.setHeader("Last-Modified", meta.mtimeUtc);
     if (req.headers["if-none-match"] === etag) {
       res.statusCode = 304;
       return res.end();
     }
     if (!width) {
       res.setHeader("Content-Type", ({ ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" })[path.extname(file).toLowerCase()] || "image/png");
-      res.setHeader("Content-Length", info.size);
+      res.setHeader("Content-Length", meta.size);
       return pipeline(createReadStream(file), res).catch(() => {});
     }
-    // Kept as promises, so two requests for the same new preview share one encode. A hit moves to the back (LRU).
-    // shortcut: previews live in memory only, so a restart re-encodes them on first view; add a disk cache if that shows up.
-    const cacheKey = `${file}:${width}:${info.mtimeMs}`;
+    // Kept as promises in memory LRU + persisted to disk cache, so restarts never re-encode previews.
+    const cacheKey = `${file}:${width}:${meta.mtimeMs}`;
     let bytes = previews.get(cacheKey);
-    if (bytes) previews.delete(cacheKey);
-    else bytes = sharp(file).resize({ width, height: width, fit: "inside", withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
+    if (bytes) {
+      previews.delete(cacheKey);
+    } else {
+      const diskFile = previewCacheDir ? path.join(previewCacheDir, `${createHash("sha1").update(cacheKey).digest("hex")}.webp`) : null;
+      bytes = (async () => {
+        if (diskFile) {
+          const cached = await readFile(diskFile).catch(() => null);
+          if (cached) return cached;
+        }
+        const encoded = await sharp(file)
+          .resize({ width, height: width, fit: "inside", withoutEnlargement: true })
+          .webp({ quality: 82, effort: 2 })
+          .toBuffer();
+        if (diskFile) {
+          const tmp = `${diskFile}.${randomUUID()}.tmp`;
+          await writeFile(tmp, encoded).then(() => rename(tmp, diskFile)).catch(() => rm(tmp, { force: true }).catch(() => {}));
+        }
+        return encoded;
+      })();
+    }
     previews.set(cacheKey, bytes);
     if (previews.size > 400) previews.delete(previews.keys().next().value);
     // Promise.resolve: an older copy of this plugin (before a Vite restart) cached plain buffers.
     const data = await Promise.resolve(bytes).catch((error) => { previews.delete(cacheKey); throw error; });
     res.setHeader("Content-Type", "image/webp");
+    res.setHeader("Content-Length", data.length);
     return res.end(data);
   }
 
@@ -1155,7 +1579,7 @@ export function wardrobeImportApi(options = {}) {
       importJobId: job.id,
     };
     const next = [...records.filter((item) => item.id !== id), record];
-    await atomicJson(importedFile, next);
+    await saveJsonFile(importedFile, next);
     return record;
   }
 
@@ -1260,7 +1684,7 @@ export function wardrobeImportApi(options = {}) {
       } finally {
         say(status, null);
       }
-    }).catch(logFailure(`The ${stageName} for job ${job.id}`)).finally(() => running.delete(lock));
+    }).catch(logFailure(`The ${stageName} for job ${job.id}`)).finally(() => releaseRunning(lock));
     running.set(lock, task);
     return task;
   }
@@ -1283,16 +1707,16 @@ export function wardrobeImportApi(options = {}) {
     }
     try {
       if (url.pathname === "/api/import/wardrobe" && req.method === "GET") {
-        return json(res, 200, await loadImported());
+        return jsonBuffer(res, 200, (await loadImportedCached()).jsonBuf);
       }
       if (url.pathname === "/api/import/config" && req.method === "GET") {
         return json(res, 200, await setupStatus());
       }
       if (url.pathname === "/api/import/version" && req.method === "GET") {
-        return json(res, 200, await versionInfo());
+        return jsonBuffer(res, 200, (await versionInfoCached()).jsonBuf);
       }
       if (url.pathname === "/api/import/settings" && req.method === "GET") {
-        return json(res, 200, await loadSettings());
+        return jsonBuffer(res, 200, (await loadSettingsCached()).jsonBuf);
       }
       if (url.pathname === "/api/import/settings" && req.method === "PATCH") {
         return json(res, 200, await saveSettings(await body(req)));
@@ -1327,14 +1751,15 @@ export function wardrobeImportApi(options = {}) {
         await serial(async () => {
           const records = await loadImported();
           removed = records.find((record) => record.id === id) || null;
-          if (removed) await atomicJson(importedFile, records.filter((record) => record.id !== id));
+          if (removed) await saveJsonFile(importedFile, records.filter((record) => record.id !== id));
         });
         if (!removed) return json(res, 404, { error: "Imported wardrobe item not found" });
-        await Promise.all([
-          rm(path.join(libraryAssetDir, `${id}-garment.png`), { force: true }),
-          rm(path.join(libraryAssetDir, `${id}-modeled.png`), { force: true }),
-          ...[removed.image, removed.backImage, removed.sourceImage, removed.backSourceImage].filter(Boolean).map((image) => rm(libraryFile(image), { force: true })),
-        ]);
+        const filesToRemove = [
+          path.join(libraryAssetDir, `${id}-garment.png`),
+          path.join(libraryAssetDir, `${id}-modeled.png`),
+          ...[removed.image, removed.backImage, removed.sourceImage, removed.backSourceImage].filter(Boolean).map((image) => libraryFile(image)),
+        ];
+        await Promise.all(filesToRemove.map((file) => { imageStatCache.delete(file); return rm(file, { force: true }); }));
         return json(res, 200, { deleted: true, id });
       }
       if (url.pathname === "/api/import/wardrobe" && req.method === "PATCH") {
@@ -1344,12 +1769,12 @@ export function wardrobeImportApi(options = {}) {
         return json(res, 200, await serial(async () => {
           const records = await loadImported();
           for (const record of records) if (ids.has(record.id)) record.unavailable = input.unavailable;
-          await atomicJson(importedFile, records);
+          await saveJsonFile(importedFile, records);
           return records;
         }));
       }
       if (url.pathname === "/api/import/plans" && req.method === "GET") {
-        return json(res, 200, await planList(await loadPlans()));
+        return jsonBuffer(res, 200, (await planListCached()).jsonBuf);
       }
       if (url.pathname === "/api/import/plans" && req.method === "POST") {
         const input = await body(req);
@@ -1371,8 +1796,9 @@ export function wardrobeImportApi(options = {}) {
       if (url.pathname === "/api/import/wait" && req.method === "GET") {
         const since = Number(url.searchParams.get("since"));
         let gone = false;
-        res.on("close", () => { gone = true; });
-        return json(res, 200, await waitForWork(Number.isFinite(since) ? since : Date.now(), () => gone));
+        let abortWait = null;
+        res.on("close", () => { gone = true; abortWait?.(); });
+        return json(res, 200, await waitForWork(Number.isFinite(since) ? since : Date.now(), () => gone, (cb) => { abortWait = cb; }));
       }
       const outfitAssetMatch = url.pathname.match(/^\/api\/import\/outfits\/([\w.-]+\.png)$/);
       if (outfitAssetMatch && req.method === "GET") {
@@ -1384,7 +1810,7 @@ export function wardrobeImportApi(options = {}) {
           const plans = await loadPlans();
           const image = plans[planMatch[1]]?.tryOn?.image;
           delete plans[planMatch[1]];
-          await atomicJson(plansFile, plans);
+          await saveJsonFile(plansFile, plans);
           await removeOutfitImage(image);
           return await planList(plans);
         }));
@@ -1542,9 +1968,17 @@ export function wardrobeImportApi(options = {}) {
       plansFile = path.join(dataDir, "plans.json");
       settingsFile = path.join(dataDir, "settings.json");
       detectionsDir = path.join(dataDir, "detections");
-      await mkdir(detectionsDir, { recursive: true });
       stylingDir = path.join(dataDir, "styling");
-      await mkdir(stylingDir, { recursive: true });
+      outfitDir = path.join(dataDir, "outfit-images");
+      libraryAssetDir = path.join(dataDir, "imported");
+      previewCacheDir = path.join(dataDir, ".cache", "previews");
+      await Promise.all([
+        mkdir(detectionsDir, { recursive: true }),
+        mkdir(stylingDir, { recursive: true }),
+        mkdir(jobsDir, { recursive: true }),
+        mkdir(libraryAssetDir, { recursive: true }),
+        mkdir(previewCacheDir, { recursive: true }),
+      ]);
       // Temp files of saves cut off by a crash; old ones only, since another copy of this plugin may be mid-save.
       for (const name of await readdir(dataDir).catch(() => [])) {
         const file = path.join(dataDir, name);
@@ -1552,7 +1986,6 @@ export function wardrobeImportApi(options = {}) {
         const info = await stat(file).catch(() => null);
         if (info && Date.now() - info.mtimeMs > 60 * 1000) await rm(file, { force: true });
       }
-      outfitDir = path.join(dataDir, "outfit-images");
       // Back cutouts cannot survive a restart either.
       const library = await loadImported().catch(() => []);
       // Cutouts and try-ons that were running when the server stopped are resumed once everything below is set up.
@@ -1560,9 +1993,6 @@ export function wardrobeImportApi(options = {}) {
       // A damaged plans.json must not stop the server from starting; plan requests keep reporting it until it is fixed.
       const interruptedTryOns = Object.values(await loadPlans().catch((error) => { console.warn(`Couldn't read plans: ${error.message}`); return {}; }))
         .filter((plan) => plan.tryOn?.status === "processing");
-      libraryAssetDir = path.join(dataDir, "imported");
-      await mkdir(jobsDir, { recursive: true });
-      await mkdir(libraryAssetDir, { recursive: true });
       for (const [record, side] of interruptedCutouts) {
         if (running.has(`${side}:${record.id}`)) continue;
         const oldPending = record[side].pending;

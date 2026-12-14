@@ -6,6 +6,10 @@ import { responsiveImageApi } from "./scripts/responsive-image-api.mjs";
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   return {
+    build: {
+      target: "es2022",
+      modulePreload: { polyfill: false },
+    },
     optimizeDeps: {
       include: ["react", "react-dom/client"],
     },

@@ -164,7 +164,10 @@ final class Store {
         }
     }
     /// Start from the last lists the server sent, so the first screen draws at once and the refresh only updates it.
-    var items: [Item] = Store.snapshot("items") ?? []
+    var items: [Item] = Store.snapshot("items") ?? [] {
+        didSet { itemsById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest }) }
+    }
+    @ObservationIgnored private var itemsById: [String: Item] = [:]
     var plans: [Plan] = Store.snapshot("plans") ?? []
     var jobs: [Job] = []
     var config: ServerConfig?
@@ -188,6 +191,7 @@ final class Store {
     private let pathMonitor = NWPathMonitor()
 
     init() {
+        itemsById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         // Wi-Fi coming or going is checked right away rather than at the next heartbeat.
         pathMonitor.pathUpdateHandler = { [weak self] _ in Task { @MainActor in await self?.checkConnection() } }
         pathMonitor.start(queue: .main)
@@ -255,7 +259,9 @@ final class Store {
         return components.url
     }
 
-    func item(_ id: String) -> Item? { items.first { $0.id == id } }
+    private static let decoder = JSONDecoder()
+
+    func item(_ id: String) -> Item? { itemsById[id] }
 
     /// retry repeats the request after a transient network error; only for requests the server handles safely twice.
     private func send<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, retry: Bool? = nil) async throws -> T {
@@ -280,11 +286,11 @@ final class Store {
             }
         }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
+            let message = (try? Self.decoder.decode([String: String].self, from: data))?["error"]
             throw ServerError(message: message ?? "Server error \(http.statusCode)")
         }
         if method != "GET" { changes += 1 }
-        return try JSONDecoder().decode(T.self, from: data)
+        return try Self.decoder.decode(T.self, from: data)
     }
 
     /// A list endpoint, skipping any entry this app can't read instead of failing the whole list.
@@ -331,12 +337,12 @@ final class Store {
             Self.saveSnapshot(items, "items")
             Self.saveSnapshot(plans, "plans")
             prefetchImages()
-            // Older servers lack these (that is what serverIsOutdated reports); a dropped request keeps what was known.
-            do { version = try await send("/api/import/version") } catch is URLError, is CancellationError {} catch { version = nil }
-            do { settings = try await send("/api/import/settings") } catch is URLError, is CancellationError {} catch { settings = nil }
-            // Searches and styling may have finished, or still be running, from before the app was closed.
-            await loadDetections()
-            await loadStyling()
+            // Secondary endpoints run concurrently instead of four serial round-trips.
+            async let versionTask: Void = loadVersion()
+            async let settingsTask: Void = loadSettings()
+            async let detectionsTask: Void = loadDetections()
+            async let stylingTask: Void = loadStyling()
+            _ = await (versionTask, settingsTask, detectionsTask, stylingTask)
             // Not part of this refresh: an action in it that finds the Mac gone refreshes, and would wait on itself.
             Task { await sendPending() }
         } catch is CancellationError {
@@ -353,12 +359,22 @@ final class Store {
         }
     }
 
-    private static func snapshot<T: Decodable>(_ name: String) -> T? {
-        (try? Data(contentsOf: URL.cachesDirectory.appending(path: "\(name).json"))).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+    private func loadVersion() async {
+        do { version = try await send("/api/import/version") } catch is URLError, is CancellationError {} catch { version = nil }
     }
 
-    private static func saveSnapshot<T: Encodable>(_ value: T, _ name: String) {
-        try? JSONEncoder().encode(value).write(to: URL.cachesDirectory.appending(path: "\(name).json"), options: .atomic)
+    private func loadSettings() async {
+        do { settings = try await send("/api/import/settings") } catch is URLError, is CancellationError {} catch { settings = nil }
+    }
+
+    private static func snapshot<T: Decodable>(_ name: String) -> T? {
+        (try? Data(contentsOf: URL.cachesDirectory.appending(path: "\(name).json"))).flatMap { try? decoder.decode(T.self, from: $0) }
+    }
+
+    private static func saveSnapshot<T: Encodable & Sendable>(_ value: T, _ name: String) {
+        Task.detached(priority: .utility) {
+            try? JSONEncoder().encode(value).write(to: URL.cachesDirectory.appending(path: "\(name).json"), options: .atomic)
+        }
     }
 
     @ObservationIgnored private var prefetching: Task<Void, Never>?
@@ -555,13 +571,18 @@ final class Store {
 
     /// One round of status checks while the AI works: live messages, photos being searched, days being styled.
     func poll() async {
-        await loadProgress()
-        if !detections.isEmpty || !uploading.isEmpty { await loadDetections() }
-        if !planning.isEmpty || !styling.isEmpty { await loadStyling() }
-        // Results land in these lists, so they're reloaded while their work runs, whichever screen is open.
-        if itemsWorking { await loadItems() }
-        if jobsWorking { await loadJobs() }
-        if tryOnsWorking { await loadPlans() }
+        let checkDetections = !detections.isEmpty || !uploading.isEmpty
+        let checkStyling = !planning.isEmpty || !styling.isEmpty
+        let checkItems = itemsWorking
+        let checkJobs = jobsWorking
+        let checkPlans = tryOnsWorking
+        async let progressTask: Void = loadProgress()
+        async let detectionsTask: Void = checkDetections ? loadDetections() : ()
+        async let stylingTask: Void = checkStyling ? loadStyling() : ()
+        async let itemsTask: Void = checkItems ? loadItems() : ()
+        async let jobsTask: Void = checkJobs ? loadJobs() : ()
+        async let plansTask: Void = checkPlans ? loadPlans() : ()
+        _ = await (progressTask, detectionsTask, stylingTask, itemsTask, jobsTask, plansTask)
     }
 
     func loadDetections() async {
@@ -674,8 +695,13 @@ final class Store {
         await run {
             // Safe to repeat: the server treats a second approve or discard of the same piece as done.
             let _: AnyCodable = try await send("/api/import/jobs/\(job.id)/stages/\(job.current.name)/\(action)", method: "POST", retry: true)
-            jobs = try await sendList("/api/import/jobs")
-            if action == "approve", job.current.name != "crop" { items = try await sendList("/api/import/wardrobe") }
+            if action == "approve", job.current.name != "crop" {
+                async let latestJobs: [Job] = sendList("/api/import/jobs")
+                async let latestItems: [Item] = sendList("/api/import/wardrobe")
+                (jobs, items) = try await (latestJobs, latestItems)
+            } else {
+                jobs = try await sendList("/api/import/jobs")
+            }
         }
     }
 }
